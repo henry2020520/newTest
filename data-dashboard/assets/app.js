@@ -1,0 +1,767 @@
+(function () {
+  "use strict";
+
+  var state = {
+    indices: [],
+    stats: null,
+    sectors: [],
+    ladder: null,
+    strategy: null,
+    strategy2: null,
+    strategy3: null,
+    strategy4: null,
+    strategy5: null,
+    currentStrategy: "s1",
+    s1Mode: "all",
+    failures: {},
+    busy: {},
+    updatedAt: null
+  };
+
+  var TIMERS = [
+    { key: "indices", every: 10000, run: loadIndices },
+    { key: "stats", every: 60000, run: loadStats },
+    { key: "sectors", every: 60000, run: loadSectors },
+    { key: "ladder", every: 90000, run: loadLadder },
+    { key: "strategy", every: 120000, run: loadStrategy }
+  ];
+
+  /* ---------------- 基础工具 ---------------- */
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function num(v) {
+    if (v === null || v === undefined || v === "" || v === "-") return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function fmtPrice(v) {
+    var n = num(v);
+    return n == null ? "--" : n.toFixed(2);
+  }
+
+  function fmtPct(v, withSign) {
+    var n = num(v);
+    if (n == null) return "--";
+    var sign = withSign !== false && n > 0 ? "+" : "";
+    return sign + n.toFixed(2) + "%";
+  }
+
+  function fmtAmount(v) {
+    var n = num(v);
+    if (n == null) return "--";
+    var abs = Math.abs(n);
+    if (abs >= 1e12) return (n / 1e12).toFixed(2) + "万亿";
+    if (abs >= 1e8) return (n / 1e8).toFixed(2) + "亿";
+    if (abs >= 1e4) return (n / 1e4).toFixed(2) + "万";
+    return n.toFixed(0);
+  }
+
+  function fmtSignedAmount(v) {
+    var n = num(v);
+    if (n == null) return "--";
+    return (n > 0 ? "+" : n < 0 ? "-" : "") + fmtAmount(Math.abs(n));
+  }
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function chgClass(v) {
+    var n = num(v);
+    if (n == null || n === 0) return "";
+    return n > 0 ? "up" : "down";
+  }
+
+  function marketLabel(market) {
+    return Number(market) === 1 ? "SH" : Number(market) === 2 ? "BJ" : "SZ";
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function shanghaiNow() {
+    var parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      weekday: "short",
+      hour12: false
+    }).formatToParts(new Date());
+    var get = function (t) {
+      var hit = parts.find(function (p) { return p.type === t; });
+      return hit ? hit.value : "";
+    };
+    return {
+      date: get("year") + "-" + get("month") + "-" + get("day"),
+      weekday: get("weekday"),
+      minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")),
+      clock: get("hour") + ":" + get("minute") + ":" + get("second")
+    };
+  }
+
+  /* ---------------- 网络 ---------------- */
+  function getJSON(path, timeoutMs) {
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, timeoutMs || 45000);
+    return fetch(path, { signal: controller.signal, headers: { Accept: "application/json" } })
+      .then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (body) {
+          if (!res.ok || !body || body.ok === false) {
+            throw new Error((body && body.error) || "HTTP " + res.status);
+          }
+          return body.data;
+        });
+      })
+      .finally(function () { clearTimeout(timer); });
+  }
+
+  function markFail(key, err) {
+    state.failures[key] = (err && err.message) || "加载失败";
+    showErrorbar();
+  }
+
+  function markOk(key) {
+    delete state.failures[key];
+    if (!Object.keys(state.failures).length) $("errorBar").hidden = true;
+  }
+
+  function showErrorbar() {
+    var keys = Object.keys(state.failures);
+    if (!keys.length) {
+      $("errorBar").hidden = true;
+      return;
+    }
+    var message = state.failures[keys[0]];
+    $("errorText").textContent = "行情数据暂不可用：" + message + "，稍后自动重试…";
+    $("errorBar").hidden = false;
+  }
+
+  function guard(key, task) {
+    if (state.busy[key]) return Promise.resolve();
+    state.busy[key] = true;
+    return task()
+      .then(function () { markOk(key); })
+      .catch(function (err) { markFail(key, err); })
+      .finally(function () { state.busy[key] = false; });
+  }
+
+  /* ---------------- 指数 ---------------- */
+  function loadIndices() {
+    return guard("indices", function () {
+      return getJSON("/api/market/indices").then(function (data) {
+        state.indices = (data && data.diff) || [];
+        renderIndices();
+        touchUpdated();
+      });
+    });
+  }
+
+  function renderIndices() {
+    var grid = $("indexGrid");
+    if (!state.indices.length) {
+      grid.innerHTML = '<div class="index-card"><div class="ic-name">暂无指数数据</div></div>';
+      return;
+    }
+    grid.innerHTML = state.indices.map(function (it) {
+      var cls = chgClass(it.f3);
+      return '<article class="index-card">' +
+        '<div class="ic-top"><span class="ic-name">' + esc(it.f14) + "</span>" +
+        '<span class="code-chip">' + esc(it.f12) + "</span></div>" +
+        '<div class="ic-value">' + fmtPrice(it.f2) + "</div>" +
+        '<div class="ic-change">' +
+        '<b class="' + cls + '">' + (num(it.f4) != null && it.f4 > 0 ? "+" : "") + fmtPrice(it.f4) + "</b>" +
+        '<span class="' + cls + '">' + fmtPct(it.f3) + "</span>" +
+        '<span class="muted ic-amount">' + fmtAmount(it.f6) + "</span>" +
+        "</div></article>";
+    }).join("");
+  }
+
+  /* ---------------- 市场情绪 ---------------- */
+  function loadStats() {
+    return guard("stats", function () {
+      return getJSON("/api/market/stats").then(function (data) {
+        state.stats = data;
+        renderStats();
+        touchUpdated();
+      });
+    });
+  }
+
+  function renderStats() {
+    var s = state.stats;
+    if (!s) return;
+    var live = (s.up || 0) + (s.down || 0) + (s.flat || 0);
+    var showLive = live >= 100;
+    $("upCount").textContent = showLive ? s.up : "--";
+    $("downCount").textContent = showLive ? s.down : "--";
+    $("flatCount").textContent = showLive ? s.flat : "--";
+    $("limitUp").textContent = s.limitUp;
+    $("limitDown").textContent = s.limitDown;
+    $("broken").textContent = s.broken;
+
+    var total = live;
+    if (showLive) {
+      $("segUp").style.width = ((s.up / total) * 100).toFixed(2) + "%";
+      $("segFlat").style.width = (((s.flat || 0) / total) * 100).toFixed(2) + "%";
+      $("segDown").style.width = ((s.down / total) * 100).toFixed(2) + "%";
+      $("breadthNote").textContent =
+        "上涨占比 " + ((s.up / total) * 100).toFixed(1) + "% · 涨停占比 " +
+        ((s.limitUp / total) * 100).toFixed(2) + "% · 共 " + (s.total || total) + " 只" +
+        ((s.suspended || 0) > 0 ? "（停牌 " + s.suspended + " 只）" : "");
+    } else if (s.stale) {
+      $("segUp").style.width = "0%";
+      $("segFlat").style.width = "0%";
+      $("segDown").style.width = "0%";
+      $("breadthNote").textContent = "开盘前：涨跌家数待开盘后更新；涨跌停、炸板与成交额为上一交易日数据。";
+    }
+
+    $("turnover").textContent = fmtAmount(s.amount);
+    $("deltaLabel").textContent = s.compareMode === "intraday" ? "较昨日此时" : "较上一交易日";
+    var deltaEl = $("turnoverDelta");
+    if (num(s.delta) == null) {
+      deltaEl.textContent = "--";
+      deltaEl.className = "";
+    } else {
+      deltaEl.textContent = fmtSignedAmount(s.delta) + "（" + fmtPct(s.deltaPct) + "）";
+      deltaEl.className = s.delta >= 0 ? "up-text" : "down-text";
+    }
+    $("statsMeta").textContent = "截至 " + (s.asOf || "--") + " · " + (s.sessionDate || "") +
+      (s.stale ? " · 开盘前快照" : "");
+  }
+
+  /* ---------------- 行业板块 ---------------- */
+  function loadSectors() {
+    return guard("sectors", function () {
+      return getJSON("/api/market/sectors").then(function (data) {
+        state.sectors = (data && data.diff) || [];
+        renderSectors();
+      });
+    });
+  }
+
+  function heatColor(pct) {
+    var n = num(pct) || 0;
+    var t = Math.min(Math.abs(n) / 3, 1);
+    var a = 0.07 + t * 0.5;
+    return n >= 0 ? "rgba(255,91,122," + a.toFixed(2) + ")" : "rgba(46,224,154," + a.toFixed(2) + ")";
+  }
+
+  function renderSectors() {
+    var grid = $("sectorHeat");
+    var items = state.sectors.slice(0, 36);
+    if (!items.length) {
+      grid.innerHTML = '<div class="heat-empty">板块数据暂不可用，稍后自动重试</div>';
+      return;
+    }
+    grid.innerHTML = items.map(function (s) {
+      var cls = num(s.f3) >= 0 ? "up-text" : "down-text";
+      return '<div class="heat-cell" style="background:' + heatColor(s.f3) + '" title="' + esc(s.f14) + " " + fmtPct(s.f3) + '">' +
+        '<span class="h-name">' + esc(s.f14) + "</span>" +
+        '<span class="h-pct ' + cls + '">' + fmtPct(s.f3) + "</span>" +
+        '<span class="h-lead">成交额 ' + fmtAmount(s.f6) + "</span>" +
+        "</div>";
+    }).join("");
+  }
+
+  /* ---------------- 连板天梯 ---------------- */
+  function loadLadder() {
+    return guard("ladder", function () {
+      return getJSON("/api/ladder").then(function (data) {
+        state.ladder = data;
+        renderLadder();
+      });
+    });
+  }
+
+  function renderLadder() {
+    var grid = $("ladderGrid");
+    var data = state.ladder;
+    if (!data || !data.levels || !data.levels.length) {
+      grid.innerHTML = '<div class="heat-empty">暂无涨停个股数据</div>';
+      $("ladderMeta").textContent = "暂无数据";
+      return;
+    }
+    $("ladderMeta").textContent = "涨停 " + data.total + " 只 · 截至 " + (data.asOf || "--");
+    grid.innerHTML = data.levels.map(function (lv) {
+      var tone = lv.level >= 4 ? "hot" : lv.level >= 2 ? "warm" : "base";
+      var chips = lv.stocks.map(function (st) {
+        return '<span class="ladder-chip" title="' + esc(marketLabel(st.market) + " " + st.code) + '">' +
+          '<b>' + esc(st.name) + "</b>" +
+          '<em class="' + chgClass(st.pct) + '">' + fmtPct(st.pct) + "</em>" +
+          "</span>";
+      }).join("");
+      return '<div class="ladder-col ' + tone + '">' +
+        '<div class="ladder-head"><span class="ladder-label">' + esc(lv.label) + "</span>" +
+        '<span class="ladder-count">' + lv.stocks.length + " 只</span></div>" +
+        '<div class="ladder-body">' + chips + "</div></div>";
+    }).join("");
+  }
+
+  /* ---------------- 战法1 ---------------- */
+  function loadStrategy() {
+    return guard("strategy", function () {
+      return getJSON("/api/strategy1").then(function (data) {
+        state.strategy = data;
+        renderStrategy();
+        touchUpdated();
+      });
+    });
+  }
+
+  function fmtHands(v) {
+    var n = num(v);
+    if (n == null) return "--";
+    if (n >= 1e4) return (n / 1e4).toFixed(2) + "万手";
+    return n.toFixed(0) + "手";
+  }
+
+  function renderStrategy() {
+    var data = state.strategy;
+    if (!data) return;
+    var hits = data.hits || [];
+    var mode = state.s1Mode || "all";
+    var shown = mode === "all" ? hits : hits.filter(function (h) {
+      return h.modes.indexOf(Number(mode)) !== -1;
+    });
+
+    $("s1Meta").textContent = "信号日 " + (data.signalDate || "--") + " · 命中 " + hits.length + " 只";
+    $("s1Scope").textContent = "候选 " + data.candidates + " 只 · 涨停池 " + poolLabel(data.poolSource) +
+      " · 窗口 " + (data.windowDates || []).join("~");
+
+    var body = $("s1Body");
+    if (!shown.length) {
+      body.innerHTML = '<tr><td colspan="10" class="table-empty">' +
+        (hits.length ? "当前模式暂无命中" : "战法1 今日暂无命中") + "</td></tr>";
+    } else {
+      body.innerHTML = shown.map(function (h, i) {
+        return "<tr>" +
+          '<td class="col-idx">' + (i + 1) + "</td>" +
+          "<td>" + esc(h.code) + "</td>" +
+          '<td class="stock-name">' + esc(h.name) + "</td>" +
+          '<td class="num ' + chgClass(h.pct) + '">' + fmtPct(h.pct) + "</td>" +
+          '<td class="num">' + fmtPrice(h.close) + "</td>" +
+          '<td class="num">' + fmtHands(h.volume) + "</td>" +
+          '<td class="num">' + (num(h.volRatio) == null ? "--" : num(h.volRatio).toFixed(1) + "%") + "</td>" +
+          "<td>" + esc(h.baseDate || "--") + "</td>" +
+          '<td class="num">' + fmtPrice(h.baseClose) + "</td>" +
+          "<td>" + h.modes.map(function (m) { return '<span class="mode-badge">' + m + "</span>"; }).join("") + "</td>" +
+          "</tr>";
+      }).join("");
+    }
+
+    var extra = $("s1Extra");
+    var diag = data.diagnostics || [];
+    if (!hits.length && diag.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<div class="diag-head">最接近的候选（未完全达标）</div>' +
+        '<div class="diag-list">' + diag.map(function (d) {
+          return '<div class="diag-item"><b>' + esc(d.name) + "</b><span>" + esc(d.code) + "</span>" +
+            '<span class="' + chgClass(d.pct) + '">' + fmtPct(d.pct) + "</span>" +
+            '<em>' + esc(d.reason) + (num(d.volRatio) == null ? "" : "（量能比 " + num(d.volRatio).toFixed(1) + "%）") + "</em></div>";
+        }).join("") + "</div>";
+    } else if (!hits.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<p class="breadth-note">今日无个股满足全部条件，已如实报告。</p>';
+    } else {
+      extra.hidden = true;
+      extra.innerHTML = "";
+    }
+  }
+
+  function poolLabel(source) {
+    if (source === "eastmoney") return "东方财富";
+    if (source === "10jqka") return "同花顺";
+    return "全市场快照";
+  }
+
+  /* ---------------- 战法2 ---------------- */
+  function loadStrategy2() {
+    return guard("strategy2", function () {
+      return getJSON("/api/strategy2").then(function (data) {
+        state.strategy2 = data;
+        renderStrategy2();
+        touchUpdated();
+      });
+    });
+  }
+
+  function renderStrategy2() {
+    var data = state.strategy2;
+    if (!data) return;
+    var hits = data.hits || [];
+    $("s2Meta").textContent = "信号日 " + (data.signalDate || "--") + " · 命中 " + hits.length + " 只";
+    $("s2Scope").textContent = "候选 " + data.candidates + " 只 · 范围 " + (data.universeSource || "--");
+
+    var body = $("s2Body");
+    if (!hits.length) {
+      body.innerHTML = '<tr><td colspan="12" class="table-empty">战法2 信号日暂无命中</td></tr>';
+    } else {
+      body.innerHTML = hits.map(function (h, i) {
+        return "<tr>" +
+          '<td class="col-idx">' + (i + 1) + "</td>" +
+          "<td>" + esc(h.code) + "</td>" +
+          '<td class="stock-name">' + esc(h.name) + "</td>" +
+          '<td class="num">' + fmtPrice(h.close) + "</td>" +
+          '<td class="num ' + chgClass(h.pct) + '">' + fmtPct(h.pct) + "</td>" +
+          '<td class="num">' + (num(h.volRatio) == null ? "--" : num(h.volRatio).toFixed(2)) + "</td>" +
+          "<td>" + esc(h.boardDate || "--") + "</td>" +
+          '<td class="num ' + chgClass(h.boardPct) + '">' + fmtPct(h.boardPct) + "</td>" +
+          '<td class="num">' + h.pullbackDays + " 日</td>" +
+          '<td class="num">' + (num(h.shrinkRatio) == null ? "--" : (num(h.shrinkRatio) * 100).toFixed(1) + "%") + "</td>" +
+          '<td class="num">' + (num(h.todayVsBoard) == null ? "--" : num(h.todayVsBoard).toFixed(2)) + "</td>" +
+          "<td>" + esc(h.tag || "--") + "</td>" +
+          "</tr>";
+      }).join("");
+    }
+
+    var extra = $("s2Extra");
+    var diag = data.diagnostics || [];
+    if (!hits.length && diag.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<div class="diag-head">最接近的候选（未完全达标）</div>' +
+        '<div class="diag-list">' + diag.map(function (d) {
+          return '<div class="diag-item"><b>' + esc(d.name) + "</b><span>" + esc(d.code) + "</span>" +
+            '<span class="' + chgClass(d.pct) + '">' + fmtPct(d.pct) + "</span>" +
+            '<em>' + esc(d.reason) +
+            (num(d.shrinkRatio) == null ? "" : "（回调均量/首板 " + (num(d.shrinkRatio) * 100).toFixed(0) + "%）") +
+            "</em></div>";
+        }).join("") + "</div>";
+    } else if (!hits.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<p class="breadth-note">今日无个股满足全部条件，已如实报告。</p>';
+    } else {
+      extra.hidden = true;
+      extra.innerHTML = "";
+    }
+  }
+
+  /* ---------------- 战法3 ---------------- */
+  function loadStrategy3() {
+    $("s3Meta").textContent = "全市场扫描中，约需 20–60 秒…";
+    return guard("strategy3", function () {
+      return getJSON("/api/strategy3", 150000).then(function (data) {
+        state.strategy3 = data;
+        renderStrategy3();
+        touchUpdated();
+      });
+    });
+  }
+
+  function renderStrategy3() {
+    var data = state.strategy3;
+    if (!data) return;
+    var hits = data.hits || [];
+    $("s3Meta").textContent = "信号日 " + (data.signalDate || "--") + " · 命中 " + hits.length + " 只";
+    $("s3Scope").textContent = "全市场 " + data.universe + " 只（剔除 ST 与北交所）";
+
+    var body = $("s3Body");
+    if (!hits.length) {
+      body.innerHTML = '<tr><td colspan="11" class="table-empty">战法3 信号日暂无命中</td></tr>';
+    } else {
+      body.innerHTML = hits.map(function (h, i) {
+        return "<tr>" +
+          '<td class="col-idx">' + (i + 1) + "</td>" +
+          "<td>" + esc(h.code) + "</td>" +
+          '<td class="stock-name">' + esc(h.name) + "</td>" +
+          '<td class="num">' + fmtPrice(h.close) + "</td>" +
+          '<td class="num ' + chgClass(h.pct) + '">' + fmtPct(h.pct) + "</td>" +
+          '<td class="num up-text">' + num(h.drawdown).toFixed(1) + "%</td>" +
+          '<td class="num">' + fmtPrice(h.yearHigh) + "</td>" +
+          '<td class="num">' + fmtPrice(h.yearLow) + "</td>" +
+          '<td class="num">' + fmtPrice(h.ma5) + "</td>" +
+          '<td class="num">' + fmtPrice(h.ma20) + "</td>" +
+          "<td>" + esc(h.crossDate || "--") + "</td>" +
+          "</tr>";
+      }).join("");
+    }
+
+    var extra = $("s3Extra");
+    var diag = data.diagnostics || [];
+    if (!hits.length && diag.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<div class="diag-head">最接近的候选（未完全达标）</div>' +
+        '<div class="diag-list">' + diag.map(function (d) {
+          return '<div class="diag-item"><b>' + esc(d.name) + "</b><span>" + esc(d.code) + "</span>" +
+            '<span class="' + chgClass(d.pct) + '">' + fmtPct(d.pct) + "</span>" +
+            '<em>' + esc(d.reason) + "（年高后回撤 " + num(d.drawdown).toFixed(1) + "%）</em></div>";
+        }).join("") + "</div>";
+    } else if (!hits.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<p class="breadth-note">今日无个股满足全部条件，已如实报告。</p>';
+    } else {
+      extra.hidden = true;
+      extra.innerHTML = "";
+    }
+  }
+
+  /* ---------------- 战法4 ---------------- */
+  function loadStrategy4() {
+    $("s4Meta").textContent = "全市场扫描中，约需 20–60 秒…";
+    return guard("strategy4", function () {
+      return getJSON("/api/strategy4", 150000).then(function (data) {
+        state.strategy4 = data;
+        renderStrategy4();
+        touchUpdated();
+      });
+    });
+  }
+
+  function renderStrategy4() {
+    var data = state.strategy4;
+    if (!data) return;
+    var hits = data.hits || [];
+    $("s4Meta").textContent = "信号日 " + (data.signalDate || "--") + " · 命中 " + hits.length + " 只";
+    $("s4Scope").textContent = "全市场 " + data.universe + " 只（剔除 ST、北交所、新股）";
+
+    var body = $("s4Body");
+    if (!hits.length) {
+      body.innerHTML = '<tr><td colspan="10" class="table-empty">战法4 信号日暂无命中</td></tr>';
+    } else {
+      body.innerHTML = hits.map(function (h, i) {
+        return "<tr>" +
+          '<td class="col-idx">' + (i + 1) + "</td>" +
+          "<td>" + esc(h.code) + "</td>" +
+          '<td class="stock-name">' + esc(h.name) + "</td>" +
+          '<td class="num">' + fmtPrice(h.close) + "</td>" +
+          '<td class="num ' + chgClass(h.pct) + '">' + fmtPct(h.pct) + "</td>" +
+          '<td class="num">' + h.maxRun + " 板</td>" +
+          '<td class="num up-text">' + num(h.rise).toFixed(1) + "%</td>" +
+          "<td>" + esc(h.highDate || "--") + "</td>" +
+          '<td class="num down-text">' + num(h.pullback).toFixed(1) + "%</td>" +
+          '<td class="num">' + fmtPrice(h.ma30) + "</td>" +
+          "</tr>";
+      }).join("");
+    }
+
+    var extra = $("s4Extra");
+    var diag = data.diagnostics || [];
+    if (!hits.length && diag.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<div class="diag-head">最接近的候选（未完全达标）</div>' +
+        '<div class="diag-list">' + diag.map(function (d) {
+          return '<div class="diag-item"><b>' + esc(d.name) + "</b><span>" + esc(d.code) + "</span>" +
+            '<span class="' + chgClass(d.pct) + '">' + fmtPct(d.pct) + "</span>" +
+            '<em>' + esc(d.reason) + "（拉升 " + num(d.rise).toFixed(0) + "%，距高 " + num(d.pullback).toFixed(0) + "%）</em></div>";
+        }).join("") + "</div>";
+    } else if (!hits.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<p class="breadth-note">今日无个股满足全部条件，已如实报告。</p>';
+    } else {
+      extra.hidden = true;
+      extra.innerHTML = "";
+    }
+  }
+
+  /* ---------------- 宝丰隆 ---------------- */
+  function loadStrategy5() {
+    $("s5Meta").textContent = "全市场扫描中…";
+    return guard("strategy5", function () {
+      return getJSON("/api/strategy5", 150000).then(function (data) {
+        state.strategy5 = data;
+        renderStrategy5();
+        touchUpdated();
+      });
+    });
+  }
+
+  function renderStrategy5() {
+    var data = state.strategy5;
+    if (!data) return;
+    var hits = data.hits || [];
+    $("s5Meta").textContent = "信号日 " + (data.signalDate || "--") + " · 命中 " + hits.length + " 只";
+    $("s5Scope").textContent = "窗口 " + (data.windowStart || "--") + " 起 20 日 · 全市场 " + data.universe + " 只";
+
+    var body = $("s5Body");
+    if (!hits.length) {
+      body.innerHTML = '<tr><td colspan="10" class="table-empty">宝丰隆 信号日暂无命中</td></tr>';
+    } else {
+      body.innerHTML = hits.map(function (h, i) {
+        return "<tr>" +
+          '<td class="col-idx">' + (i + 1) + "</td>" +
+          "<td>" + esc(h.code) + "</td>" +
+          '<td class="stock-name">' + esc(h.name) + "</td>" +
+          '<td class="num">' + fmtPrice(h.close) + "</td>" +
+          '<td class="num ' + chgClass(h.pct) + '">' + fmtPct(h.pct) + "</td>" +
+          '<td class="num">' + h.limitCount + " 次</td>" +
+          '<td class="num">' + fmtPrice(h.maxClose) + "</td>" +
+          '<td class="num down-text">' + num(h.drawdown).toFixed(1) + "%</td>" +
+          "<td>" + esc(h.lastLimitDate || "--") + "</td>" +
+          "<td>" + (h.sealed ? "涨停" : "走强未封板") + "</td>" +
+          "</tr>";
+      }).join("");
+    }
+
+    var extra = $("s5Extra");
+    var diag = data.diagnostics || [];
+    if (!hits.length && diag.length) {
+      extra.hidden = false;
+      extra.innerHTML = '<div class="diag-head">最接近的候选（未完全达标）</div>' +
+        '<div class="diag-list">' + diag.map(function (d) {
+          return '<div class="diag-item"><b>' + esc(d.name) + "</b><span>" + esc(d.code) + "</span>" +
+            '<span class="' + chgClass(d.pct) + '">' + fmtPct(d.pct) + "</span>" +
+            '<em>' + esc(d.reason) + "（回调 " + num(d.drawdown).toFixed(1) + "%）</em></div>";
+        }).join("") + "</div>";
+    } else {
+      extra.hidden = true;
+      extra.innerHTML = "";
+    }
+  }
+
+  /* ---------------- 时间与状态 ---------------- */
+  function touchUpdated() {
+    var now = shanghaiNow();
+    state.updatedAt = now.clock;
+    $("updateTime").textContent = "更新于 " + now.clock;
+    $("footTime").textContent = now.clock;
+  }
+
+  function renderClock() {
+    var now = shanghaiNow();
+    var names = { Mon: "周一", Tue: "周二", Wed: "周三", Thu: "周四", Fri: "周五", Sat: "周六", Sun: "周日" };
+    $("today").textContent = now.date + " " + (names[now.weekday] || now.weekday);
+    renderMarketStatus(now);
+  }
+
+  function renderMarketStatus(now) {
+    var m = now.minutes;
+    var weekend = now.weekday === "Sat" || now.weekday === "Sun";
+    var label = "已收盘";
+    var cls = "closed";
+    if (weekend) {
+      label = "休市";
+    } else if (m >= 555 && m < 570) {
+      label = "集合竞价";
+      cls = "pre";
+    } else if ((m >= 570 && m < 690) || (m >= 780 && m < 900)) {
+      label = "交易中";
+      cls = "open";
+    } else if (m >= 690 && m < 780) {
+      label = "午间休市";
+    } else if (m < 570) {
+      label = "未开盘";
+    }
+    var el = $("marketStatus");
+    el.textContent = label;
+    el.className = "market-pill " + cls;
+  }
+
+  /* ---------------- 交互 ---------------- */
+  function bindUI() {
+    $("refreshBtn").addEventListener("click", function () {
+      state.failures = {};
+      $("errorBar").hidden = true;
+      refreshAll();
+    });
+    $("retryBtn").addEventListener("click", function () {
+      state.failures = {};
+      $("errorBar").hidden = true;
+      refreshAll();
+    });
+
+    $("modeTabs").addEventListener("click", function (e) {
+      var btn = e.target.closest("button[data-mode]");
+      if (!btn || btn.classList.contains("active")) return;
+      Array.prototype.forEach.call($("modeTabs").children, function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      state.s1Mode = btn.getAttribute("data-mode");
+      renderStrategy();
+    });
+
+    $("strategyTabs").addEventListener("click", function (e) {
+      var btn = e.target.closest("button[data-strategy]");
+      if (!btn || btn.classList.contains("active")) return;
+      Array.prototype.forEach.call($("strategyTabs").children, function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      var key = btn.getAttribute("data-strategy");
+      state.currentStrategy = key;
+      $("s1Panel").hidden = key !== "s1";
+      $("s2Panel").hidden = key !== "s2";
+      $("s3Panel").hidden = key !== "s3";
+      $("s4Panel").hidden = key !== "s4";
+      $("s5Panel").hidden = key !== "s5";
+      if (key === "s2" && !state.strategy2) loadStrategy2();
+      if (key === "s3" && !state.strategy3) loadStrategy3();
+      if (key === "s4" && !state.strategy4) loadStrategy4();
+      if (key === "s5" && !state.strategy5) loadStrategy5();
+    });
+
+    var menu = $("menuBtn");
+    var scrim = $("scrim");
+    var sidebar = $("sidebar");
+    menu.addEventListener("click", function () {
+      sidebar.classList.toggle("open");
+      scrim.classList.toggle("show");
+    });
+    scrim.addEventListener("click", function () {
+      sidebar.classList.remove("open");
+      scrim.classList.remove("show");
+    });
+
+    document.querySelectorAll("[data-nav]").forEach(function (a) {
+      a.addEventListener("click", function () {
+        sidebar.classList.remove("open");
+        scrim.classList.remove("show");
+      });
+    });
+
+    window.addEventListener("scroll", highlightNav, { passive: true });
+  }
+
+  function highlightNav() {
+    var sections = ["market", "ladder", "screener", "about"];
+    var current = sections[0];
+    var offset = window.scrollY + 120;
+    sections.forEach(function (id) {
+      var el = $(id);
+      if (el && el.offsetTop <= offset) current = id;
+    });
+    document.querySelectorAll("[data-nav]").forEach(function (a) {
+      a.classList.toggle("active", a.getAttribute("href") === "#" + current);
+    });
+  }
+
+  function refreshAll() {
+    loadIndices();
+    loadStats();
+    loadSectors();
+    loadLadder();
+    loadStrategy();
+    if (state.strategy2) loadStrategy2();
+    if (state.strategy3) loadStrategy3();
+    if (state.strategy4) loadStrategy4();
+    if (state.strategy5) loadStrategy5();
+  }
+
+  function init() {
+    renderClock();
+    setInterval(renderClock, 1000);
+    bindUI();
+    refreshAll();
+    highlightNav();
+
+    TIMERS.forEach(function (t) {
+      setInterval(function () {
+        if (document.hidden) return;
+        t.run();
+      }, t.every);
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

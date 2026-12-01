@@ -1,0 +1,1603 @@
+"use strict";
+
+/**
+ * Nova Markets 行情服务
+ * - 静态站点托管（dist/public）
+ * - 同源 /api 聚合腾讯证券（行情、K线）与新浪财经（榜单、行业板块、搜索），
+ *   服务端请求并缓存，规避浏览器跨域限制，同时降低上游压力。
+ */
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const PORT = Number(process.env.PORT) || 8000;
+const HOST = "0.0.0.0";
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, "public");
+
+const UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+const REFERER = "https://finance.sina.com.cn/";
+const PREFIX = { 0: "sz", 1: "sh", 2: "bj" };
+const MARKET_OF = { sh: 1, sz: 0, bj: 2 };
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8"
+};
+
+/* ---------------- 缓存 ---------------- */
+const cache = new Map();
+let lastGoodStats = null;
+
+function cached(key, ttl, producer) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.promise;
+  const promise = producer()
+    .then((value) => {
+      cache.set(key, { at: Date.now(), promise: Promise.resolve(value) });
+      return value;
+    })
+    .catch((err) => {
+      cache.delete(key);
+      throw err;
+    });
+  cache.set(key, { at: Date.now(), promise });
+  return promise;
+}
+
+/* ---------------- 上游请求 ---------------- */
+const decoderGbk = (() => {
+  try {
+    return new TextDecoder("gbk");
+  } catch (err) {
+    return null;
+  }
+})();
+
+async function fetchBuffer(url, timeout, headers) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": UA,
+      "Referer": headers && headers.referer ? headers.referer : REFERER
+    },
+    signal: AbortSignal.timeout(timeout || 9000)
+  });
+  if (!res.ok) throw new Error(`upstream ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function fetchGbk(url, timeout) {
+  const buf = await fetchBuffer(url, timeout);
+  if (decoderGbk) return decoderGbk.decode(buf);
+  // 极端环境下退回 latin1，仅影响中文名称，数值不受影响
+  return buf.toString("latin1");
+}
+
+function parseTencentQuotes(text) {
+  const out = {};
+  const re = /v_([a-z]{2}\d{6})="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(text))) {
+    out[m[1]] = m[2].split("~");
+  }
+  return out;
+}
+
+function toNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function tencentQuoteRows(fields) {
+  if (!fields || fields.length < 46) return null;
+  const amountWan = toNum(fields[37]);
+  const mcapYi = toNum(fields[45]);
+  return {
+    price: toNum(fields[3]),
+    prevClose: toNum(fields[4]),
+    open: toNum(fields[5]),
+    change: toNum(fields[31]),
+    pct: toNum(fields[32]),
+    high: toNum(fields[33]),
+    low: toNum(fields[34]),
+    volume: toNum(fields[36]),
+    amount: amountWan == null ? null : amountWan * 1e4,
+    turnover: toNum(fields[38]),
+    pe: toNum(fields[39]),
+    totalMcap: mcapYi == null ? null : mcapYi * 1e8,
+    name: fields[1],
+    code: fields[2],
+    time: fields[30] || ""
+  };
+}
+
+async function fetchQuotes(symbols) {
+  const url = "https://qt.gtimg.cn/q=" + symbols.join(",");
+  const text = await fetchGbk(url, 8000);
+  return parseTencentQuotes(text);
+}
+
+/* ---------------- 业务接口 ---------------- */
+const INDEXES = [
+  { symbol: "sh000001", code: "000001", market: 1 },
+  { symbol: "sz399001", code: "399001", market: 0 },
+  { symbol: "sz399006", code: "399006", market: 0 },
+  { symbol: "sh000300", code: "000300", market: 1 }
+];
+
+function handleIndices() {
+  return cached("indices", 8000, async () => {
+    const map = await fetchQuotes(INDEXES.map((i) => i.symbol));
+    const diff = INDEXES.map((def) => {
+      const q = tencentQuoteRows(map[def.symbol]);
+      if (!q) return null;
+      return {
+        f2: q.price,
+        f3: q.pct,
+        f4: q.change,
+        f5: q.volume,
+        f6: q.amount,
+        f12: def.code,
+        f13: def.market,
+        f14: q.name
+      };
+    }).filter(Boolean);
+    return { total: diff.length, diff };
+  });
+}
+
+function parseIndustry(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return [];
+  let obj;
+  try {
+    obj = JSON.parse(text.slice(start, end + 1));
+  } catch (err) {
+    return [];
+  }
+  return Object.keys(obj).map((key) => {
+    const p = String(obj[key]).split(",");
+    return {
+      f12: p[0],
+      f14: p[1],
+      f3: toNum(p[5]),
+      f6: toNum(p[7]),
+      f128: p[12] || "",
+      f136: toNum(p[9])
+    };
+  }).filter((s) => s.f14);
+}
+
+function handleSectors() {
+  return cached("sectors", 60000, async () => {
+    const text = await fetchGbk("https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php", 9000);
+    const diff = parseIndustry(text);
+    if (!diff.length) throw new Error("行业板块数据为空");
+    diff.sort((a, b) => (b.f3 || 0) - (a.f3 || 0));
+    return { total: diff.length, diff };
+  });
+}
+
+/* ---------------- 全市场统计 ---------------- */
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function shanghaiNow() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(new Date());
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value;
+  const hour = Number(get("hour")) % 24;
+  return {
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    minutes: hour * 60 + Number(get("minute"))
+  };
+}
+
+function limitRatio(code, market, name) {
+  if (/^(30|68)/.test(code)) return 0.2;
+  if (market === 2) return 0.3;
+  if (/ST/i.test(name || "")) return 0.05;
+  return 0.1;
+}
+
+function limitUpPrice(prevClose, ratio) {
+  return Math.round(prevClose * (1 + ratio) * 100) / 100;
+}
+
+function limitDownPrice(prevClose, ratio) {
+  return Math.round(prevClose * (1 - ratio) * 100) / 100;
+}
+
+async function fetchRankPage(page) {
+  const url =
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData" +
+    `?page=${page}&num=100&sort=symbol&asc=1&node=hs_a&symbol=&_s_r_a=page`;
+  const buf = await fetchBuffer(url, 15000);
+  const rows = JSON.parse(buf.toString("utf8"));
+  if (!Array.isArray(rows)) throw new Error("全市场数据异常");
+  return rows;
+}
+
+function scanMarket() {
+  return cached("scan", 120000, async () => {
+    const BATCH = 8;
+    let all = [];
+    for (let start = 1; start <= 60; start += BATCH) {
+      const pages = [];
+      for (let p = start; p < start + BATCH && p <= 60; p += 1) pages.push(p);
+      const results = await Promise.all(pages.map((p) => fetchRankPage(p).catch(() => null)));
+      let empty = 0;
+      results.forEach((rows) => {
+        if (!rows || !rows.length) {
+          empty += 1;
+          return;
+        }
+        all = all.concat(rows);
+      });
+      if (empty === pages.length) break;
+      if (all.length >= 6200) break;
+    }
+    if (all.length < 1000) throw new Error("全市场数据获取失败");
+    return all;
+  });
+}
+
+async function fetchSina5(symbol) {
+  const url =
+    "https://quotes.sina.cn/cn/api/jsonp_v2.php/x/CN_MarketDataService.getKLineData" +
+    `?symbol=${symbol}&scale=5&ma=no&datalen=200`;
+  const text = (await fetchBuffer(url, 12000)).toString("utf8");
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  if (start < 0 || end <= start) throw new Error("分时数据为空");
+  return JSON.parse(text.slice(start, end + 1)).map((b) => ({
+    day: b.day,
+    amount: toNum(b.amount) || 0
+  }));
+}
+
+function computeStats() {
+  return cached("stats", 60000, async () => {
+    const rows = await scanMarket();
+    const now = shanghaiNow();
+    let up = 0;
+    let down = 0;
+    let flat = 0;
+    let suspended = 0;
+    let limitUp = 0;
+    let limitDown = 0;
+    let broken = 0;
+    const limitUps = [];
+
+    rows.forEach((r) => {
+      const code = String(r.code || "");
+      const price = toNum(r.trade);
+      const prev = toNum(r.settlement);
+      const prefix = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+      const market = prefix == null ? 0 : prefix;
+      if (!price || !prev) {
+        suspended += 1;
+        return;
+      }
+      const pct = toNum(r.changepercent) || 0;
+      if (pct > 0) up += 1;
+      else if (pct < 0) down += 1;
+      else flat += 1;
+
+      const ratio = limitRatio(code, market, r.name);
+      const upPrice = limitUpPrice(prev, ratio);
+      const downPrice = limitDownPrice(prev, ratio);
+      const high = toNum(r.high);
+
+      if (price >= upPrice - 0.005) {
+        limitUp += 1;
+        limitUps.push({ code, market, name: r.name || code, pct, ratio });
+      } else {
+        if (price <= downPrice + 0.005) limitDown += 1;
+        if (high != null && high >= upPrice - 0.005) broken += 1;
+      }
+    });
+
+    let amount = null;
+    let sessionDate = now.date;
+    let quoteMinutes = now.minutes;
+    try {
+      const map = await fetchQuotes(["sh000001", "sz399001"]);
+      const sh = tencentQuoteRows(map.sh000001);
+      const sz = tencentQuoteRows(map.sz399001);
+      if (sh && sz && sh.amount != null && sz.amount != null) amount = sh.amount + sz.amount;
+      const raw = sh && sh.time ? sh.time : "";
+      if (/^\d{14}$/.test(raw)) {
+        sessionDate = `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
+        quoteMinutes = Number(raw.slice(8, 10)) * 60 + Number(raw.slice(10, 12));
+      }
+    } catch (err) {
+      amount = null;
+    }
+
+    let prevAmount = null;
+    let prevDate = null;
+    try {
+      const bars = await Promise.all(["sh000001", "sz399106"].map((s) => fetchSina5(s)));
+      const byDay = {};
+      bars[0].concat(bars[1]).forEach((b) => {
+        const d = String(b.day).slice(0, 10);
+        if (!byDay[d]) byDay[d] = [];
+        byDay[d].push(b);
+      });
+      const days = Object.keys(byDay).sort();
+      const idx = days.indexOf(sessionDate);
+      const target = idx > 0 ? days[idx - 1] : idx === -1 ? days[days.length - 1] : null;
+      if (target) {
+        prevDate = target;
+        const partial = sessionDate === now.date && quoteMinutes < 900;
+        prevAmount = byDay[target]
+          .filter((b) => {
+            if (!partial) return true;
+            const hm = String(b.day).slice(11, 16).split(":");
+            return Number(hm[0]) * 60 + Number(hm[1]) <= quoteMinutes;
+          })
+          .reduce((a, b) => a + b.amount, 0);
+      }
+    } catch (err) {
+      prevAmount = null;
+    }
+
+    const delta = amount != null && prevAmount != null ? amount - prevAmount : null;
+    limitUps.sort((a, b) => b.pct - a.pct);
+
+    const result = {
+      up,
+      down,
+      flat,
+      suspended,
+      total: rows.length,
+      limitUp,
+      limitDown,
+      broken,
+      amount,
+      prevAmount,
+      prevDate,
+      delta,
+      deltaPct: delta != null && prevAmount ? (delta / prevAmount) * 100 : null,
+      compareMode: sessionDate === now.date && quoteMinutes < 900 ? "intraday" : "session",
+      sessionDate,
+      asOf: `${pad2(Math.floor(quoteMinutes / 60))}:${pad2(quoteMinutes % 60)}`,
+      limitUps
+    };
+
+    const live = result.up + result.down + result.flat;
+    if (live < 100) {
+      result.stale = true;
+      try {
+        const counts = await Promise.all([
+          emPoolCount("ZT", sessionDate),
+          emPoolCount("DT", sessionDate),
+          emPoolCount("ZB", sessionDate)
+        ]);
+        if (counts[0] != null) result.limitUp = counts[0];
+        if (counts[1] != null) result.limitDown = counts[1];
+        if (counts[2] != null) result.broken = counts[2];
+      } catch (err) {
+        /* 保持原值 */
+      }
+      if (lastGoodStats) return Object.assign({}, lastGoodStats, { stale: true });
+      return result;
+    }
+    lastGoodStats = result;
+    return result;
+  });
+}
+
+/* ---------------- 战法1：涨停后缩量回踩 ---------------- */
+function parseBars(klines) {
+  return klines
+    .map((line) => String(line).split(","))
+    .filter((p) => p.length > 5)
+    .map((p) => ({
+      date: p[0],
+      open: toNum(p[1]),
+      close: toNum(p[2]),
+      high: toNum(p[3]),
+      low: toNum(p[4]),
+      volume: toNum(p[5])
+    }))
+    .filter((b) => b.close != null && b.low != null && b.volume != null);
+}
+
+async function emPoolCount(kind, date) {
+  const day = String(date).replace(/-/g, "");
+  return cached(`pool:cnt:${kind}:${day}`, 3600000, async () => {
+    const url =
+      `https://push2ex.eastmoney.com/getTopic${kind}Pool?ut=7eea3edcaed734bea9cbfc24409ed989` +
+      `&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt:asc&date=${day}`;
+    const buf = await fetchBuffer(url, 10000, { referer: "https://quote.eastmoney.com/" });
+    const json = JSON.parse(buf.toString("utf8"));
+    if (!json || !json.data) return null;
+    return typeof json.data.tc === "number" ? json.data.tc : null;
+  });
+}
+
+async function fetchEmPool(date) {
+  const day = String(date).replace(/-/g, "");
+  return cached(`pool:em:${day}`, 3600000, async () => {
+    const url =
+      "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989" +
+      `&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=fbt:asc&date=${day}`;
+    const buf = await fetchBuffer(url, 12000, { referer: "https://quote.eastmoney.com/" });
+    const json = JSON.parse(buf.toString("utf8"));
+    const pool = (json && json.data && json.data.pool) || [];
+    return pool.map((x) => ({ code: String(x.c), name: x.n }));
+  });
+}
+
+async function fetchThsPool(date) {  const day = String(date).replace(/-/g, "");
+  return cached(`pool:ths:${day}`, 3600000, async () => {
+    const url =
+      "https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool?page=1&limit=500" +
+      "&field=199112,10,9001,330323,330324,330325,9002,330329,133971,133970,1968584,3475914,9003,9004" +
+      `&filter=HS,GEM2STAR&order_field=330324&order_type=0&date=${day}`;
+    const buf = await fetchBuffer(url, 12000, {
+      referer: "https://data.10jqka.com.cn/datacenterph/limitup/limtupInfo.html"
+    });
+    const json = JSON.parse(buf.toString("utf8"));
+    const info = (json && json.data && json.data.info) || [];
+    return info.map((x) => ({ code: String(x.code), name: x.name }));
+  });
+}
+
+function isBoardExcluded(code, name) {
+  if (/^(4|8|9)/.test(code)) return true;
+  if (/ST|退/i.test(name || "")) return true;
+  return false;
+}
+
+function limitThreshold(code) {
+  return /^(30|68)/.test(code) ? 19.4 : 9.7;
+}
+
+function strategy1() {
+  return cached("strategy1", 180000, async () => {
+    const stats = await computeStats();
+    const snapshot = new Map();
+    const rows = await scanMarket();
+    let liveRows = 0;
+    rows.forEach((r) => {
+      if (toNum(r.trade)) liveRows += 1;
+      const m = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+      snapshot.set(String(r.code), {
+        name: r.name,
+        pct: toNum(r.changepercent),
+        price: toNum(r.trade),
+        market: m == null ? 0 : m
+      });
+    });
+    const snapshotValid = liveRows > 100;
+
+    const indexK = await klineFromSina("000001", 1, "101", 25).catch(() =>
+      klineFromTencent("000001", 1, "101", 25)
+    );
+    const dates = parseBars(indexK.klines).map((b) => b.date);
+    const signalIdx = dates.length - 1;
+    const signalDate = dates[signalIdx];
+    const windowDates = dates.slice(Math.max(0, signalIdx - 8), signalIdx);
+    const winSet = new Set(windowDates);
+
+    let poolSource = "eastmoney";
+    let pool = new Map();
+    const emSets = await Promise.all(windowDates.map((d) => fetchEmPool(d).catch(() => [])));
+    emSets.forEach((list) => list.forEach((x) => pool.set(x.code, x.name)));
+    if (pool.size < 30) {
+      poolSource = "10jqka";
+      pool = new Map();
+      const thsSets = await Promise.all(windowDates.map((d) => fetchThsPool(d).catch(() => [])));
+      thsSets.forEach((list) => list.forEach((x) => pool.set(x.code, x.name)));
+    }
+
+    let candidates = [];
+    if (pool.size >= 30) {
+      pool.forEach((name, code) => {
+        const snap = snapshot.get(code);
+        const cleanName = (snap && snap.name) || name;
+        if (isBoardExcluded(code, cleanName)) return;
+        if (snapshotValid && snap && snap.pct != null && snap.pct >= 0) return;
+        const market = /^6/.test(code) ? 1 : snap && snap.market != null ? snap.market : 0;
+        candidates.push({ code, name: cleanName, market, pct: snap ? snap.pct : null });
+      });
+    } else {
+      if (!snapshotValid) throw new Error("涨停池数据暂不可用，请稍后重试");
+      poolSource = "snapshot";
+      rows.forEach((r) => {
+        const code = String(r.code || "");
+        const pct = toNum(r.changepercent);
+        const amount = toNum(r.amount);
+        const m = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+        if (pct == null || pct >= 0) return;
+        if (isBoardExcluded(code, r.name)) return;
+        if (!amount || amount < 1e7) return;
+        candidates.push({ code, name: r.name, market: m == null ? 0 : m, pct });
+      });
+      candidates = candidates.slice(0, 500);
+    }
+
+    const hits = [];
+    const diagnostics = [];
+    const reasonStats = {};
+
+    await mapLimit(candidates, 8, async (c) => {
+      let bars;
+      try {
+        const data = await klineFromSina(c.code, c.market, "101", 25).catch(() =>
+          klineFromTencent(c.code, c.market, "101", 25)
+        );
+        bars = parseBars(data.klines);
+      } catch (err) {
+        return;
+      }
+      if (bars.length < 3) return;
+      const last = bars[bars.length - 1];
+      if (last.date !== signalDate) {
+        reasonStats["停牌/无最新行情"] = (reasonStats["停牌/无最新行情"] || 0) + 1;
+        return;
+      }
+      const sigPct = (last.close / bars[bars.length - 2].close - 1) * 100;
+      if (!(sigPct < 0)) {
+        reasonStats["当日未收阴"] = (reasonStats["当日未收阴"] || 0) + 1;
+        return;
+      }
+      let baseIdx = -1;
+      for (let i = 1; i < bars.length; i += 1) {
+        if (!winSet.has(bars[i].date)) continue;
+        const p = (bars[i].close / bars[i - 1].close - 1) * 100;
+        if (p >= limitThreshold(c.code)) baseIdx = i;
+      }
+      if (baseIdx < 0) {
+        reasonStats["窗口内无涨停"] = (reasonStats["窗口内无涨停"] || 0) + 1;
+        return;
+      }
+      if (!(last.close < bars[baseIdx].close)) {
+        reasonStats["未回调"] = (reasonStats["未回调"] || 0) + 1;
+        diagnostics.push({ code: c.code, name: c.name, reason: "未回调", pct: sigPct });
+        return;
+      }
+      let minLow = Infinity;
+      for (let i = baseIdx + 1; i < bars.length; i += 1) {
+        if (bars[i].low < minLow) minLow = bars[i].low;
+      }
+      if (!(minLow > bars[baseIdx].low)) {
+        reasonStats["跌破涨停日低点"] = (reasonStats["跌破涨停日低点"] || 0) + 1;
+        diagnostics.push({ code: c.code, name: c.name, reason: "跌破涨停日低点", pct: sigPct });
+        return;
+      }
+      const vol = last.volume;
+      const prev = bars[bars.length - 2].volume;
+      const avg = (n) => {
+        let sum = 0;
+        let cnt = 0;
+        for (let i = bars.length - 1 - n; i <= bars.length - 2; i += 1) {
+          if (i >= 0) {
+            sum += bars[i].volume;
+            cnt += 1;
+          }
+        }
+        return cnt ? sum / cnt : 0;
+      };
+      const modes = [];
+      if (prev > 0 && vol <= prev * 0.5) modes.push(1);
+      if (avg(4) > 0 && vol <= avg(4) * 0.5) modes.push(2);
+      if (prev > 0 && vol <= prev * 0.6) modes.push(3);
+      if (avg(2) > 0 && vol <= avg(2) * 0.5) modes.push(4);
+      if (!modes.length) {
+        reasonStats["缩量不达标"] = (reasonStats["缩量不达标"] || 0) + 1;
+        diagnostics.push({
+          code: c.code,
+          name: c.name,
+          reason: "缩量不达标",
+          pct: sigPct,
+          volRatio: prev > 0 ? (vol / prev) * 100 : null
+        });
+        return;
+      }
+      hits.push({
+        code: c.code,
+        market: c.market,
+        name: c.name,
+        pct: sigPct,
+        close: last.close,
+        volume: vol,
+        volRatio: prev > 0 ? (vol / prev) * 100 : null,
+        baseDate: bars[baseIdx].date,
+        baseClose: bars[baseIdx].close,
+        modes
+      });
+    });
+
+    hits.sort((a, b) => b.modes.length - a.modes.length || (a.volRatio || 999) - (b.volRatio || 999));
+    diagnostics.sort((a, b) => (a.volRatio || 999) - (b.volRatio || 999));
+
+    return {
+      signalDate,
+      windowDates,
+      poolSource,
+      candidates: candidates.length,
+      hits: hits.slice(0, 120),
+      reasonStats,
+      diagnostics: diagnostics.slice(0, 10),
+      updatedAt: stats.asOf
+    };
+  });
+}
+
+
+function avgVol(bars, endExclusive, count) {
+  let sum = 0;
+  let cnt = 0;
+  for (let i = endExclusive - count; i < endExclusive; i += 1) {
+    if (i >= 0) {
+      sum += bars[i].volume;
+      cnt += 1;
+    }
+  }
+  return cnt ? sum / cnt : 0;
+}
+
+function strategy2() {
+  return cached("strategy2", 180000, async () => {
+    const stats = await computeStats();
+    const rows = await scanMarket();
+    const snapshotValid = rows.filter((r) => toNum(r.trade)).length > 100;
+
+    const indexK = await klineFromSina("000001", 1, "101", 35).catch(() =>
+      klineFromTencent("000001", 1, "101", 35)
+    );
+    const dates = parseBars(indexK.klines).map((b) => b.date);
+    const signalDate = dates[dates.length - 1];
+
+    let universeSource = "全市场涨幅≥3%";
+    const candidates = [];
+    if (snapshotValid) {
+      rows.forEach((r) => {
+        const code = String(r.code || "");
+        const pct = toNum(r.changepercent);
+        const amount = toNum(r.amount);
+        if (pct == null || pct < 3) return;
+        if (isBoardExcluded(code, r.name)) return;
+        if (!amount || amount < 2e7) return;
+        const m = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+        candidates.push({ code, name: r.name, market: m == null ? 0 : m });
+      });
+      candidates.sort((a, b) => b.pct - a.pct);
+      candidates.length = Math.min(candidates.length, 500);
+    } else {
+      universeSource = "涨停池（开盘前）";
+      const list = await fetchEmPool(signalDate).catch(() => []);
+      const seen = new Set();
+      list.forEach((x) => {
+        const code = String(x.code);
+        if (seen.has(code)) return;
+        seen.add(code);
+        if (isBoardExcluded(code, x.name)) return;
+        const market = /^6/.test(code) ? 1 : /^(0|3)/.test(code) ? 0 : 2;
+        candidates.push({ code, name: x.name, market });
+      });
+    }
+
+    const hits = [];
+    const diagnostics = [];
+    const reasonStats = {};
+    const bump = (key) => {
+      reasonStats[key] = (reasonStats[key] || 0) + 1;
+    };
+    const diag = (c, reason, extra) =>
+      diagnostics.push(Object.assign({ code: c.code, name: c.name, reason, pct: c.pct }, extra || {}));
+
+    await mapLimit(candidates, 8, async (c) => {
+      let bars;
+      try {
+        const data = await klineFromSina(c.code, c.market, "101", 45).catch(() =>
+          klineFromTencent(c.code, c.market, "101", 45)
+        );
+        bars = parseBars(data.klines);
+      } catch (err) {
+        return;
+      }
+      const n = bars.length;
+      if (n < 15) return;
+      const last = bars[n - 1];
+      if (last.date !== signalDate) {
+        bump("停牌/无最新行情");
+        return;
+      }
+      const lim = limitThreshold(c.code);
+      const sigPct = (last.close / bars[n - 2].close - 1) * 100;
+      const volRatio = avgVol(bars, n - 1, 5) > 0 ? last.volume / avgVol(bars, n - 1, 5) : 0;
+      const isYang = last.close > last.open || sigPct >= lim - 0.45;
+
+      let boardIdx = -1;
+      for (let i = n - 2; i >= Math.max(1, n - 9); i -= 1) {
+        const pctI = (bars[i].close / bars[i - 1].close - 1) * 100;
+        if (pctI < lim - 0.45) continue;
+        const amp = bars[i - 1].close > 0 ? ((bars[i].high - bars[i].low) / bars[i - 1].close) * 100 : 0;
+        const pre5 = avgVol(bars, i, 5);
+        const volOk = pre5 > 0 && bars[i].volume >= pre5 * 1.5;
+        const prevPct = i >= 2 ? (bars[i - 1].close / bars[i - 2].close - 1) * 100 : -99;
+        if (amp >= 3.5 && volOk && prevPct < lim - 0.45) {
+          boardIdx = i;
+          break;
+        }
+      }
+      if (boardIdx < 0) {
+        bump("近8日无合格首板");
+        return;
+      }
+      const b = bars[boardIdx];
+      const pullbackDays = n - 1 - boardIdx - 1;
+      if (pullbackDays < 1) {
+        bump("无回调");
+        return;
+      }
+      if (pullbackDays > 7) {
+        bump("回调超过7日");
+        return;
+      }
+
+      let brokeLow = false;
+      let maxDayRatio = 0;
+      let sumVol = 0;
+      for (let i = boardIdx + 1; i < n - 1; i += 1) {
+        if (bars[i].close < b.low) brokeLow = true;
+        const ratio = b.volume > 0 ? bars[i].volume / b.volume : 0;
+        if (ratio > maxDayRatio) maxDayRatio = ratio;
+        sumVol += bars[i].volume;
+      }
+      const shrinkRatio = b.volume > 0 ? sumVol / pullbackDays / b.volume : 1;
+      if (brokeLow) {
+        bump("回调收盘破首板低点");
+        diag(c, "回调收盘破首板低点", { shrinkRatio });
+        return;
+      }
+      if (shrinkRatio > 0.9) {
+        bump("回调未缩量");
+        diag(c, "回调未缩量", { shrinkRatio });
+        return;
+      }
+      if (maxDayRatio > 1.05) {
+        bump("回调单日放量");
+        diag(c, "回调单日放量", { shrinkRatio });
+        return;
+      }
+      if (!(last.close > b.high)) {
+        bump("未突破首板高点");
+        diag(c, "未突破首板高点", { shrinkRatio });
+        return;
+      }
+      if (!(bars[n - 2].close < b.high)) {
+        bump("前一日已站上首板高点");
+        diag(c, "前一日已站上首板高点", { shrinkRatio });
+        return;
+      }
+      if (!isYang) {
+        bump("今日非阳线");
+        return;
+      }
+      const todayVsBoard = b.volume > 0 ? last.volume / b.volume : 0;
+      if (!(volRatio >= 1)) {
+        bump("突破无量");
+        diag(c, "突破无量", { shrinkRatio, volRatio });
+        return;
+      }
+      if (!(todayVsBoard >= 1)) {
+        bump("量能弱于首板");
+        diag(c, "量能弱于首板", { shrinkRatio, volRatio });
+        return;
+      }
+
+      hits.push({
+        code: c.code,
+        market: c.market,
+        name: c.name,
+        close: last.close,
+        pct: sigPct,
+        boardDate: b.date,
+        boardPct: (b.close / bars[boardIdx - 1].close - 1) * 100,
+        pullbackDays,
+        shrinkRatio,
+        volRatio,
+        todayVsBoard,
+        boardLow: b.low,
+        boardHigh: b.high,
+        signalDate,
+        tag: sigPct >= lim - 0.45 ? "涨停突破" : "放量突破"
+      });
+    });
+
+    hits.sort((a, b) => b.volRatio - a.volRatio);
+    diagnostics.sort((a, b) => (a.shrinkRatio || 9) - (b.shrinkRatio || 9));
+
+    return {
+      signalDate,
+      universeSource,
+      candidates: candidates.length,
+      hits: hits.slice(0, 120),
+      reasonStats,
+      diagnostics: diagnostics.slice(0, 10),
+      updatedAt: stats.asOf
+    };
+  });
+}
+
+
+function smaAt(values, n, i) {
+  if (i - n + 1 < 0) return null;
+  let sum = 0;
+  for (let k = i - n + 1; k <= i; k += 1) sum += values[k];
+  return sum / n;
+}
+
+function emaSeries(values, period) {
+  const k = 2 / (period + 1);
+  const out = [];
+  let prev = values[0];
+  values.forEach((v, i) => {
+    prev = i === 0 ? v : v * k + prev * (1 - k);
+    out.push(prev);
+  });
+  return out;
+}
+
+function strategy3() {
+  return cached("strategy3", 1800000, async () => {
+    const stats = await computeStats();
+    const rows = await scanMarket();
+    const indexK = await klineFromSina("000001", 1, "101", 12).catch(() =>
+      klineFromTencent("000001", 1, "101", 12)
+    );
+    const dates = parseBars(indexK.klines).map((b) => b.date);
+    const signalDate = dates[dates.length - 1];
+
+    const universe = [];
+    rows.forEach((r) => {
+      const code = String(r.code || "");
+      const name = r.name || "";
+      if (!code || !name) return;
+      if (/ST/i.test(name)) return;
+      if (/^(8|4|9)/.test(code)) return;
+      const m = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+      universe.push({ code, name, market: m == null ? 0 : m });
+    });
+
+    const hits = [];
+    const diagnostics = [];
+    const reasonStats = {};
+    const bump = (key) => {
+      reasonStats[key] = (reasonStats[key] || 0) + 1;
+    };
+    const diag = (c, reason, extra) =>
+      diagnostics.push(Object.assign({ code: c.code, name: c.name, reason }, extra || {}));
+
+    await mapLimit(universe, 14, async (c) => {
+      let bars;
+      try {
+        const data = await klineFromTencent(c.code, c.market, "101", 320).catch(() =>
+          klineFromSina(c.code, c.market, "101", 250)
+        );
+        bars = parseBars(data.klines);
+      } catch (err) {
+        return;
+      }
+      const n = bars.length;
+      if (n < 60) {
+        bump("上市不足60日");
+        return;
+      }
+      const last = bars[n - 1];
+      if (last.date !== signalDate) {
+        bump("停牌/无最新行情");
+        return;
+      }
+
+      const start = Math.max(0, n - 250);
+      let hi = -Infinity;
+      let hiIdx = start;
+      for (let i = start; i < n; i += 1) {
+        if (bars[i].high > hi) {
+          hi = bars[i].high;
+          hiIdx = i;
+        }
+      }
+      let lo = Infinity;
+      for (let i = hiIdx + 1; i < n; i += 1) {
+        if (bars[i].low < lo) lo = bars[i].low;
+      }
+      if (!isFinite(lo)) {
+        bump("年内新高无回撤");
+        return;
+      }
+      const drawdown = ((hi - lo) / hi) * 100;
+      const pct = (last.close / bars[n - 2].close - 1) * 100;
+      if (!(drawdown > 30)) {
+        bump("回撤不足30%");
+        return;
+      }
+
+      const closes = bars.map((b) => b.close);
+      const ma5 = [];
+      const ma20 = [];
+      for (let i = 0; i < n; i += 1) {
+        ma5.push(smaAt(closes, 5, i));
+        ma20.push(smaAt(closes, 20, i));
+      }
+      let crossIdx = -1;
+      for (let i = Math.max(1, n - 4); i < n; i += 1) {
+        if (ma5[i] == null || ma20[i] == null || ma5[i - 1] == null) continue;
+        if (ma5[i] > ma20[i] && ma5[i - 1] <= ma20[i - 1]) crossIdx = i;
+      }
+      if (crossIdx < 0) {
+        bump("近4日无MA5上穿MA20");
+        return;
+      }
+      if (!(ma5[n - 1] > ma20[n - 1])) {
+        bump("MA5已回落MA20下方");
+        diag(c, "MA5已回落MA20下方", { drawdown, pct });
+        return;
+      }
+      if (crossIdx < 20) {
+        bump("样本不足");
+        return;
+      }
+      let maPrior = false;
+      for (let j = crossIdx - 20; j < crossIdx; j += 1) {
+        if (ma5[j] > ma20[j]) maPrior = true;
+      }
+      if (maPrior) {
+        bump("MA20日内非首叉");
+        diag(c, "MA20日内非首叉", { drawdown, pct });
+        return;
+      }
+
+      const ema12 = emaSeries(closes, 12);
+      const ema26 = emaSeries(closes, 26);
+      const dif = closes.map((_, i) => ema12[i] - ema26[i]);
+      const dea = emaSeries(dif, 9);
+      if (!(dif[n - 1] > dea[n - 1])) {
+        bump("MACD当前未金叉");
+        diag(c, "MACD当前未金叉", { drawdown, pct });
+        return;
+      }
+      let macdCross = -1;
+      for (let i = 1; i < n; i += 1) {
+        if (dif[i] > dea[i] && dif[i - 1] <= dea[i - 1]) macdCross = i;
+      }
+      if (macdCross < 0) {
+        bump("MACD无金叉");
+        return;
+      }
+      let macdPrior = false;
+      for (let j = Math.max(0, macdCross - 16); j < macdCross; j += 1) {
+        if (dif[j] > dea[j]) macdPrior = true;
+      }
+      if (macdPrior) {
+        bump("MACD16日内非首叉");
+        diag(c, "MACD16日内非首叉", { drawdown, pct });
+        return;
+      }
+
+      hits.push({
+        code: c.code,
+        name: c.name,
+        close: last.close,
+        pct,
+        drawdown,
+        yearHigh: hi,
+        yearLow: lo,
+        ma5: ma5[n - 1],
+        ma20: ma20[n - 1],
+        crossDate: bars[crossIdx].date,
+        dif: dif[n - 1],
+        dea: dea[n - 1],
+        signalDate
+      });
+    });
+
+    hits.sort((a, b) => b.drawdown - a.drawdown);
+    diagnostics.sort((a, b) => b.drawdown - a.drawdown);
+
+    return {
+      signalDate,
+      universe: universe.length,
+      hits: hits.slice(0, 120),
+      reasonStats,
+      diagnostics: diagnostics.slice(0, 10),
+      updatedAt: stats.asOf
+    };
+  });
+}
+
+function strategy4() {
+  return cached("strategy4", 1800000, async () => {
+    const stats = await computeStats();
+    const rows = await scanMarket();
+    const indexK = await klineFromSina("000001", 1, "101", 12).catch(() =>
+      klineFromTencent("000001", 1, "101", 12)
+    );
+    const dates = parseBars(indexK.klines).map((b) => b.date);
+    const signalDate = dates[dates.length - 1];
+
+    const universe = [];
+    rows.forEach((r) => {
+      const code = String(r.code || "");
+      const name = r.name || "";
+      if (!code || !name) return;
+      if (/ST/i.test(name)) return;
+      if (/^(8|4|9)/.test(code)) return;
+      const m = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+      universe.push({ code, name, market: m == null ? 0 : m });
+    });
+
+    const hits = [];
+    const diagnostics = [];
+    const reasonStats = {};
+    const bump = (key) => {
+      reasonStats[key] = (reasonStats[key] || 0) + 1;
+    };
+    const diag = (c, reason, extra) =>
+      diagnostics.push(Object.assign({ code: c.code, name: c.name, reason }, extra || {}));
+
+    await mapLimit(universe, 14, async (c) => {
+      let bars;
+      try {
+        const data = await klineFromSina(c.code, c.market, "101", 140).catch(() =>
+          klineFromTencent(c.code, c.market, "101", 140)
+        );
+        bars = parseBars(data.klines);
+      } catch (err) {
+        return;
+      }
+      const n = bars.length;
+      if (n < 60) {
+        bump("上市不足60日");
+        return;
+      }
+      const last = bars[n - 1];
+      if (last.date !== signalDate) {
+        bump("停牌/无最新行情");
+        return;
+      }
+      const lim = limitThreshold(c.code);
+
+      const ma30 = [];
+      const closes30 = bars.map((b) => b.close);
+      for (let i = 0; i < n; i += 1) ma30.push(smaAt(closes30, 30, i));
+
+      const start40 = Math.max(1, n - 41);
+      let maxRun = 0;
+      let run = 0;
+      for (let i = start40; i < n; i += 1) {
+        const pct = (bars[i].close / bars[i - 1].close - 1) * 100;
+        run = pct >= lim - 0.45 ? run + 1 : 0;
+        if (run > maxRun) maxRun = run;
+      }
+      const pct = (last.close / bars[n - 2].close - 1) * 100;
+      if (maxRun < 2) {
+        bump("40日内连板不足2天");
+        return;
+      }
+
+      let hi = -Infinity;
+      let hiIdx = -1;
+      for (let i = start40; i < n; i += 1) {
+        if (bars[i].high > hi) {
+          hi = bars[i].high;
+          hiIdx = i;
+        }
+      }
+      if (hiIdx < 0 || hiIdx >= n - 1) {
+        bump("最高价未早于今日");
+        return;
+      }
+      const baseClose = bars[start40].close;
+      const rise = ((hi - baseClose) / baseClose) * 100;
+      const pullback = ((hi - last.close) / hi) * 100;
+      if (!(rise >= 70)) {
+        bump("区间拉升不足70%");
+        return;
+      }
+
+      if (!(ma30[n - 1] != null)) {
+        bump("30日线数据不足");
+        return;
+      }
+      if (!(last.low < ma30[n - 1] && last.close > ma30[n - 1])) {
+        bump("今日未跌破收回30日线");
+        diag(c, "今日未企稳30日线", { rise, pullback, pct });
+        return;
+      }
+      let hold = true;
+      for (let i = n - 7; i < n - 1; i += 1) {
+        if (!(bars[i].low >= ma30[i])) hold = false;
+      }
+      if (!hold) {
+        bump("前6日未守住30日线");
+        diag(c, "前6日未守住30日线", { rise, pullback, pct });
+        return;
+      }
+
+      hits.push({
+        code: c.code,
+        name: c.name,
+        close: last.close,
+        pct,
+        maxRun,
+        rise,
+        pullback,
+        highDate: bars[hiIdx].date,
+        ma30: ma30[n - 1],
+        signalDate
+      });
+    });
+
+    hits.sort((a, b) => b.rise - a.rise);
+    diagnostics.sort((a, b) => b.rise - a.rise);
+
+    return {
+      signalDate,
+      universe: universe.length,
+      hits: hits.slice(0, 120),
+      reasonStats,
+      diagnostics: diagnostics.slice(0, 10),
+      updatedAt: stats.asOf
+    };
+  });
+}
+
+function strategy5() {
+  return cached("strategy5", 900000, async () => {
+    const stats = await computeStats();
+    const rows = await scanMarket();
+    const indexK = await klineFromSina("000001", 1, "101", 30).catch(() =>
+      klineFromTencent("000001", 1, "101", 30)
+    );
+    const dates = parseBars(indexK.klines).map((b) => b.date);
+    const signalDate = dates[dates.length - 1];
+    const windowDates = dates.slice(-20);
+
+    const universe = [];
+    rows.forEach((r) => {
+      const code = String(r.code || "");
+      const name = r.name || "";
+      if (!code || !name) return;
+      if (/ST/i.test(name)) return;
+      if (/^(8|4|9)/.test(code)) return;
+      const m = MARKET_OF[String(r.symbol || "").slice(0, 2)];
+      universe.push({ code, name, market: m == null ? 0 : m });
+    });
+
+    const hits = [];
+    const diagnostics = [];
+    const reasonStats = {};
+    const bump = (key) => {
+      reasonStats[key] = (reasonStats[key] || 0) + 1;
+    };
+    const diag = (c, reason, extra) =>
+      diagnostics.push(Object.assign({ code: c.code, name: c.name, reason }, extra || {}));
+
+    await mapLimit(universe, 14, async (c) => {
+      let bars;
+      try {
+        const data = await klineFromSina(c.code, c.market, "101", 45).catch(() =>
+          klineFromTencent(c.code, c.market, "101", 45)
+        );
+        bars = parseBars(data.klines);
+      } catch (err) {
+        return;
+      }
+      const n = bars.length;
+      if (n < 25) {
+        bump("上市不足25日");
+        return;
+      }
+      const last = bars[n - 1];
+      if (last.date !== signalDate) {
+        bump("停牌/无最新行情");
+        return;
+      }
+      const lim = limitThreshold(c.code);
+      const pct = (last.close / bars[n - 2].close - 1) * 100;
+      if (!(pct > 0.5)) {
+        bump("今日涨幅不足0.5%");
+        return;
+      }
+
+      const winStart = Math.max(1, n - 20);
+      let limitCount = 0;
+      let lastLimitDate = null;
+      let lastLimitIdx = -1;
+      let maxClose = -Infinity;
+      for (let i = winStart; i < n; i += 1) {
+        if (bars[i].close > maxClose) maxClose = bars[i].close;
+        const p = (bars[i].close / bars[i - 1].close - 1) * 100;
+        if (p >= lim - 0.2) {
+          limitCount += 1;
+          lastLimitDate = bars[i].date;
+          lastLimitIdx = i;
+        }
+      }
+      if (limitCount < 2) {
+        bump("20日内涨停不足2次");
+        return;
+      }
+      const drawdown = (last.close / maxClose - 1) * 100;
+      if (!(drawdown <= -8)) {
+        bump("未回调8%");
+        diag(c, "未回调8%", { drawdown, pct });
+        return;
+      }
+      if (lastLimitIdx >= n - 3) {
+        bump("近3日出现涨停");
+        diag(c, "近3日出现涨停", { drawdown, pct });
+        return;
+      }
+
+      hits.push({
+        code: c.code,
+        name: c.name,
+        close: last.close,
+        pct,
+        limitCount,
+        maxClose,
+        drawdown,
+        lastLimitDate,
+        sealed: pct >= lim - 0.2,
+        signalDate
+      });
+    });
+
+    hits.sort((a, b) => a.drawdown - b.drawdown || b.limitCount - a.limitCount);
+    diagnostics.sort((a, b) => (a.drawdown || 0) - (b.drawdown || 0));
+
+    return {
+      signalDate,
+      windowStart: windowDates[0],
+      universe: universe.length,
+      hits: hits.slice(0, 200),
+      reasonStats,
+      diagnostics: diagnostics.slice(0, 10),
+      updatedAt: stats.asOf
+    };
+  });
+}
+
+function stripStats(stats) {  const copy = Object.assign({}, stats);
+  delete copy.limitUps;
+  return copy;
+}
+
+async function mapLimit(items, limit, worker) {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function parseKlineRows(klines) {
+  return klines
+    .map((line) => String(line).split(","))
+    .filter((p) => p.length > 5)
+    .map((p) => ({ date: p[0], close: toNum(p[2]) }));
+}
+
+function computeLadder() {
+  return cached("ladder", 90000, async () => {
+    const stats = await computeStats();
+    const sessionDate = stats.sessionDate;
+    const stocks = stats.limitUps.slice(0, 400);
+    const results = [];
+
+    await mapLimit(stocks, 6, async (s) => {
+      let streak = 1;
+      try {
+        const data = await klineFromTencent(s.code, s.market, "101", 25).catch(() =>
+          klineFromSina(s.code, s.market, "101", 25)
+        );
+        const bars = parseKlineRows(data.klines).filter((b) => b.close != null);
+        if (bars.length >= 2 && bars[bars.length - 1].date === sessionDate) {
+          let count = 0;
+          for (let i = bars.length - 1; i >= 1; i -= 1) {
+            const upPrice = limitUpPrice(bars[i - 1].close, s.ratio);
+            if (bars[i].close >= upPrice - 0.005) count += 1;
+            else break;
+          }
+          streak = Math.max(count, 1);
+        }
+      } catch (err) {
+        streak = 1;
+      }
+      results.push({ code: s.code, market: s.market, name: s.name, pct: s.pct, streak });
+    });
+
+    const groups = new Map();
+    results.forEach((item) => {
+      if (!groups.has(item.streak)) groups.set(item.streak, []);
+      groups.get(item.streak).push(item);
+    });
+    const levels = [...groups.keys()]
+      .sort((a, b) => b - a)
+      .map((level) => {
+        const list = groups.get(level).sort((a, b) => b.pct - a.pct);
+        return {
+          level,
+          label: level === 1 ? "首板" : `${level}板`,
+          stocks: list.map((x) => ({ code: x.code, market: x.market, name: x.name, pct: x.pct }))
+        };
+      });
+
+    return {
+      sessionDate,
+      asOf: stats.asOf,
+      total: stats.limitUp,
+      analyzed: results.length,
+      levels
+    };
+  });
+}
+
+const RANK = {
+  gainers: { sort: "changepercent", asc: 0 },
+  losers: { sort: "changepercent", asc: 1 },
+  amount: { sort: "amount", asc: 0 },
+  turnover: { sort: "turnoverratio", asc: 0 }
+};
+
+function handleRank(type) {
+  const cfg = RANK[type] || RANK.gainers;
+  return cached(`rank:${type}`, 8000, async () => {
+    const url =
+      "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData" +
+      `?page=1&num=20&sort=${cfg.sort}&asc=${cfg.asc}&node=hs_a&symbol=&_s_r_a=page`;
+    const buf = await fetchBuffer(url, 9000);
+    const rows = JSON.parse(buf.toString("utf8"));
+    if (!Array.isArray(rows)) throw new Error("榜单数据异常");
+    const diff = rows.map((r) => {
+      const m = MARKET_OF[String(r.symbol).slice(0, 2)];
+      const settlement = toNum(r.settlement);
+      const high = toNum(r.high);
+      const low = toNum(r.low);
+      const amplitude =
+        settlement && settlement > 0 && high != null && low != null
+          ? ((high - low) / settlement) * 100
+          : null;
+      return {
+        f2: toNum(r.trade),
+        f3: toNum(r.changepercent),
+        f4: toNum(r.pricechange),
+        f6: toNum(r.amount),
+        f7: amplitude,
+        f8: toNum(r.turnoverratio),
+        f9: toNum(r.per),
+        f12: String(r.code),
+        f13: m == null ? 0 : m,
+        f14: r.name
+      };
+    });
+    return { total: diff.length, diff };
+  });
+}
+
+function normalizeKline(rows, name) {
+  const out = [];
+  let prev = null;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const open = toNum(row[1]);
+    const close = toNum(row[2]);
+    const high = toNum(row[3]);
+    const low = toNum(row[4]);
+    const volume = toNum(row[5]);
+    if (open == null || close == null) continue;
+    const change = prev == null ? null : close - prev;
+    const pct = prev ? (change / prev) * 100 : null;
+    out.push([row[0], open, close, high, low, volume, 0, 0, pct, change, 0].join(","));
+    prev = close;
+  }
+  return { name: name || "", klines: out };
+}
+
+async function klineFromTencent(code, market, klt, lmt) {
+  const symbol = `${PREFIX[market]}${code}`;
+  const key = klt === "102" ? "week" : klt === "103" ? "month" : "day";
+  const url =
+    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},${key},,,${lmt},qfq`;
+  const buf = await fetchBuffer(url, 9000, { referer: "https://gu.qq.com/" });
+  const json = JSON.parse(buf.toString("utf8"));
+  if (!json || json.code !== 0 || !json.data || !json.data[symbol]) throw new Error("K线数据为空");
+  const node = json.data[symbol];
+  const rows = node["qfq" + key] || node[key] || [];
+  let name = "";
+  if (node.qt && node.qt[symbol] && Array.isArray(node.qt[symbol])) name = node.qt[symbol][1];
+  if (!rows.length) throw new Error("K线数据为空");
+  return normalizeKline(rows, name);
+}
+
+async function klineFromSina(code, market, klt, lmt) {
+  if (klt === "103") throw new Error("月K备用源不可用");
+  const symbol = `${PREFIX[market]}${code}`;
+  const scale = klt === "102" ? 1200 : 240;
+  const url =
+    "https://quotes.sina.cn/cn/api/jsonp_v2.php/x/CN_MarketDataService.getKLineData" +
+    `?symbol=${symbol}&scale=${scale}&ma=no&datalen=${lmt}`;
+  const buf = await fetchBuffer(url, 9000, { referer: "https://finance.sina.com.cn/" });
+  const text = buf.toString("utf8");
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  if (start < 0 || end <= start) throw new Error("K线数据为空");
+  const rows = JSON.parse(text.slice(start, end + 1));
+  const mapped = rows.map((r) => [
+    r.day,
+    r.open,
+    r.close,
+    r.high,
+    r.low,
+    toNum(r.volume) == null ? 0 : toNum(r.volume) / 100
+  ]);
+  if (!mapped.length) throw new Error("K线数据为空");
+  return normalizeKline(mapped, "");
+}
+
+function handleKline(code, market, period, limit) {
+  const klt = ["101", "102", "103"].includes(String(period)) ? String(period) : "101";
+  const lmt = Math.min(Math.max(Number(limit) || 180, 30), 300);
+  return cached(`kline:${market}.${code}:${klt}:${lmt}`, 30000, async () => {
+    try {
+      const primary = await klineFromTencent(code, market, klt, lmt);
+      if (primary.klines.length >= 10 || lmt < 30) return primary;
+      try {
+        const fallback = await klineFromSina(code, market, klt, lmt);
+        return fallback.klines.length > primary.klines.length ? fallback : primary;
+      } catch (err) {
+        return primary;
+      }
+    } catch (err) {
+      return klineFromSina(code, market, klt, lmt);
+    }
+  });
+}
+
+/* ---------------- 静态文件 ---------------- */
+function sendJSON(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(body);
+}
+
+function serveStatic(req, res, pathname) {
+  let rel = pathname;
+  try {
+    rel = decodeURIComponent(pathname);
+  } catch (err) {
+    res.writeHead(400);
+    return res.end("Bad Request");
+  }
+  if (rel.endsWith("/")) rel += "index.html";
+  const resolved = path.resolve(PUBLIC_DIR, "." + rel);
+  if (!resolved.startsWith(PUBLIC_DIR + path.sep)) {
+    res.writeHead(403);
+    return res.end("Forbidden");
+  }
+  fs.stat(resolved, (err, stat) => {
+    if (err || !stat.isFile()) {
+      const fallback = path.join(PUBLIC_DIR, "index.html");
+      return fs.readFile(fallback, (e, buf) => {
+        if (e) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          return res.end("Not Found");
+        }
+        res.writeHead(200, {
+          "Content-Type": MIME[".html"],
+          "Content-Length": buf.length,
+          "Cache-Control": "no-cache"
+        });
+        res.end(req.method === "HEAD" ? undefined : buf);
+      });
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    fs.readFile(resolved, (readErr, buf) => {
+      if (readErr) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        return res.end("Internal Server Error");
+      }
+      res.writeHead(200, {
+        "Content-Type": MIME[ext] || "application/octet-stream",
+        "Content-Length": buf.length,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff"
+      });
+      res.end(req.method === "HEAD" ? undefined : buf);
+    });
+  });
+}
+
+/* ---------------- 路由 ---------------- */
+async function handleApi(req, res, url) {
+  const p = url.pathname;
+  try {
+    let data;
+    if (p === "/api/market/indices") data = await handleIndices();
+    else if (p === "/api/market/sectors") data = await handleSectors();
+    else if (p === "/api/market/stats") data = await computeStats().then(stripStats);
+    else if (p === "/api/ladder") data = await computeLadder();
+    else if (p === "/api/strategy1") data = await strategy1();
+    else if (p === "/api/strategy2") data = await strategy2();
+    else if (p === "/api/strategy3") data = await strategy3();
+    else if (p === "/api/strategy4") data = await strategy4();
+    else if (p === "/api/strategy5") data = await strategy5();
+    else if (p === "/api/rank") data = await handleRank(url.searchParams.get("type") || "gainers");
+    else if (p === "/api/health") {
+      data = { status: "ok", time: new Date().toISOString(), cached: cache.size };
+    } else {
+      return sendJSON(res, 404, { ok: false, error: "接口不存在" });
+    }
+    sendJSON(res, 200, { ok: true, data });
+  } catch (err) {
+    const payload = { ok: false, error: "行情数据获取失败，请稍后重试" };
+    if (url.searchParams.get("debug") === "1") payload.detail = String(err && err.message ? err.message : err);
+    sendJSON(res, 502, payload);
+  }
+}
+
+const server = http.createServer((req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", Allow: "GET, HEAD" });
+    return res.end("Method Not Allowed");
+  }
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  } catch (err) {
+    res.writeHead(400);
+    return res.end("Bad Request");
+  }
+  if (url.pathname.startsWith("/api/")) return handleApi(req, res, url);
+  return serveStatic(req, res, url.pathname);
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`大A数据看板 listening on http://${HOST}:${PORT}`);
+});
+
+function shutdown() {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
