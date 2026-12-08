@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="description" content="大A数据看板 — A股实时行情：指数总览、涨跌停与连板天梯、选股榜单。数据来源腾讯证券与新浪财经。" />
+<title>大A数据看板</title>
+<link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">A</div>
+      <div class="brand-text">
+        <strong>大A数据看板</strong>
+        <span>行情终端</span>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <p class="nav-label">行情</p>
+      <a class="nav-item active" href="#market" data-nav>
+        <svg viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z"/></svg>
+        市场总览
+      </a>
+      <a class="nav-item" href="#ladder" data-nav>
+        <svg viewBox="0 0 24 24"><path d="M5 3h4v7h6V6h4v15H5V3Zm2 13h2v3H7v-3Zm4-2h2v5h-2v-5Zm4-3h2v8h-2v-8Z"/></svg>
+        连板天梯
+      </a>
+      <a class="nav-item" href="#screener" data-nav>
+        <svg viewBox="0 0 24 24"><path d="M3 5h18v2H3V5Zm2 5h14v2H5v-2Zm3 5h8v2H8v-2Z"/></svg>
+        战法
+      </a>
+
+      <p class="nav-label">参考</p>
+      <a class="nav-item" href="#about" data-nav>
+        <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-2h2v2Zm0-4h-2V7h2v6Z"/></svg>
+        数据说明
+      </a>
+    </nav>
+
+    <div class="sidebar-card">
+      <div class="source-row">
+        <span class="pulse"></span>
+        <div>
+          <strong>实时行情</strong>
+          <p>腾讯证券 · 新浪财经</p>
+        </div>
+      </div>
+      <div class="source-meta">
+        <span>行情延迟</span><b>约 15 秒</b>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="菜单">
+        <svg viewBox="0 0 24 24"><path d="M3 6h18v2H3V6Zm0 5h18v2H3v-2Zm0 5h18v2H3v-2Z"/></svg>
+      </button>
+      <div class="page-heading">
+        <h1>大A数据看板</h1>
+        <p id="today"></p>
+      </div>
+      <div class="topbar-actions">
+        <span class="market-pill" id="marketStatus">--</span>
+        <span class="update-time" id="updateTime">数据加载中…</span>
+        <button class="icon-btn" id="refreshBtn" aria-label="刷新">
+          <svg viewBox="0 0 24 24"><path d="M12 6V3L8 7l4 4V8a4 4 0 1 1-4 4H6a6 6 0 1 0 6-6Z"/></svg>
+        </button>
+        <div class="avatar">DA</div>
+      </div>
+    </header>
+
+    <div class="error-bar" id="errorBar" hidden>
+      <span class="err-icon">!</span>
+      <span id="errorText">行情接口暂时不可用，正在自动重试…</span>
+      <button id="retryBtn">立即重试</button>
+    </div>
+
+    <!-- ============ 模块一：市场总览 ============ -->
+    <section class="section" id="market">
+      <div class="section-head">
+        <div>
+          <h2>市场总览</h2>
+          <p>核心指数、涨跌分布、涨跌停与行业 / 概念板块热力</p>
+        </div>
+        <span class="module-tag">市场全景</span>
+      </div>
+
+      <div class="index-grid" id="indexGrid">
+        <div class="index-card skeleton"></div>
+        <div class="index-card skeleton"></div>
+        <div class="index-card skeleton"></div>
+        <div class="index-card skeleton"></div>
+        <div class="index-card skeleton"></div>
+      </div>
+
+      <div class="market-grid">
+        <article class="panel span-2">
+          <div class="panel-head">
+            <h3>涨跌分布</h3>
+            <span class="muted" id="statsMeta">统计中…</span>
+          </div>
+
+          <div class="stat-grid">
+            <div class="stat-cell">
+              <span class="stat-label">上涨家数</span>
+              <strong class="up-text" id="upCount">--</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">下跌家数</span>
+              <strong class="down-text" id="downCount">--</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">平盘</span>
+              <strong class="flat-text" id="flatCount">--</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">涨停</span>
+              <strong class="up-text" id="limitUp">--</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">跌停</span>
+              <strong class="down-text" id="limitDown">--</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-label">炸板</span>
+              <strong class="amber-text" id="broken">--</strong>
+            </div>
+          </div>
+
+          <div class="breadth-bar">
+            <i class="seg-up" id="segUp"></i>
+            <i class="seg-flat" id="segFlat"></i>
+            <i class="seg-down" id="segDown"></i>
+          </div>
+
+          <div class="turnover">
+            <div class="turnover-item">
+              <span>今日总成交额</span>
+              <strong id="turnover">--</strong>
+            </div>
+            <div class="turnover-item">
+              <span id="deltaLabel">较昨日此时</span>
+              <strong id="turnoverDelta">--</strong>
+            </div>
+            <div class="turnover-item">
+              <span>主力净流入</span>
+              <strong id="mainInflow">--</strong>
+            </div>
+          </div>
+
+          <p class="breadth-note" id="breadthNote">--</p>
+        </article>
+
+        <article class="panel span-2">
+          <div class="panel-head">
+            <h3>行业板块热力</h3>
+            <span class="muted">涨幅前 15 · 跌幅前 15</span>
+          </div>
+          <div class="heat-grid" id="sectorHeat">
+            <div class="heat-empty">加载板块数据…</div>
+          </div>
+          <p class="breadth-note">跌幅前 15</p>
+          <div class="heat-grid" id="sectorHeatDown">
+            <div class="heat-empty">加载板块数据…</div>
+          </div>
+        </article>
+
+        <article class="panel span-2">
+          <div class="panel-head">
+            <h3>概念板块热力</h3>
+            <span class="muted">涨幅前 15 · 跌幅前 15</span>
+          </div>
+          <div class="heat-grid" id="conceptHeat">
+            <div class="heat-empty">加载概念数据…</div>
+          </div>
+          <p class="breadth-note">跌幅前 15</p>
+          <div class="heat-grid" id="conceptHeatDown">
+            <div class="heat-empty">加载概念数据…</div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ============ 模块二：连板天梯 ============ -->
+    <section class="section" id="ladder">
+      <div class="section-head">
+        <div>
+          <h2>连板天梯</h2>
+          <p>按连续涨停天数分组，自高板向首板排列</p>
+        </div>
+        <span class="module-tag" id="ladderMeta">加载中…</span>
+      </div>
+
+      <article class="panel ladder-panel">
+        <div class="ladder-grid" id="ladderGrid">
+          <div class="heat-empty">加载连板数据…</div>
+        </div>
+        <p class="breadth-note" id="ladderNote">连续涨停天数按前复权日 K 逐日推算；封板状态以最新价格为基准。</p>
+      </article>
+    </section>
+
+    <!-- ============ 模块三：战法选股 ============ -->
+    <section class="section" id="screener">
+      <div class="section-head">
+        <div>
+          <h2>战法选股</h2>
+          <p>两套涨停结构战法：缩量回踩 · N 字结构</p>
+        </div>
+        <span class="module-tag">战法</span>
+      </div>
+
+      <div class="strategy-tabs" id="strategyTabs">
+        <button class="active" data-strategy="s1">战法1 · 涨停回踩缩量</button>
+        <button data-strategy="s2">战法2 · N 字结构</button>
+        <button data-strategy="s3">战法3 · N字回调中</button>
+        <button data-strategy="s4">战法4 · 连板回踩企稳</button>
+        <button data-strategy="s5">战法5 · 深跌首叉</button>
+        <button data-strategy="s6">战法6 · 宝丰隆 · 涨停回调再走强</button>
+        <button data-strategy="s7">战法7 · W底</button>
+        <button data-strategy="s8">战法8 · 倒锤/背离首金</button>
+        <button data-strategy="s9">战法9 · 雷神之锤</button>
+        <button data-strategy="s10">战法10 · 二板巨量分歧</button>
+      </div>
+
+      <div id="s1Panel">
+        <article class="panel">
+          <div class="table-toolbar">
+            <div class="tabs" id="modeTabs">
+              <button class="active" data-mode="all">全部</button>
+              <button data-mode="1">模式1</button>
+              <button data-mode="2">模式2</button>
+              <button data-mode="3">模式3</button>
+              <button data-mode="4">模式4</button>
+              <button data-mode="5">模式5</button>
+            </div>
+            <span class="muted" id="s1Meta">加载中…</span>
+            <span class="muted" id="s1Scope">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th class="col-idx">#</th>
+                  <th>代码</th>
+                  <th>名称</th>
+                  <th class="num">信号日涨跌</th>
+                  <th class="num">收盘价</th>
+                  <th class="num">成交量</th>
+                  <th class="num">量能比</th>
+                  <th class="sortable" data-sort-base title="点击切换涨停日排序">涨停日 ↑</th>
+                  <th class="num">涨停日收盘</th>
+                  <th>命中模式</th>
+                </tr>
+              </thead>
+              <tbody id="s1Body">
+                <tr><td colspan="10" class="table-empty">加载战法1名单…</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="s1-extra" id="s1Extra" hidden></div>
+          <p class="breadth-note" id="s1Note">近 8 个交易日内收盘涨停（收盘封板）→ 随后回调收阴 → 缩量 → 不破涨停日低点。</p>
+        </article>
+      </div>
+
+      <div id="s2Panel" hidden>
+        <article class="panel">
+          <div class="table-toolbar">
+            <span class="muted" id="s2Meta">加载中…</span>
+            <span class="muted" id="s2Scope">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th class="col-idx">#</th>
+                  <th>代码</th>
+                  <th>名称</th>
+                  <th class="num">收盘价</th>
+                  <th class="num">今日涨幅</th>
+                  <th class="num">量比</th>
+                  <th>锚定日</th>
+                  <th class="num">锚定日涨幅</th>
+                  <th class="num sortable" data-sort-days title="点击切换回调天数排序">回调天数 ↓</th>
+                  <th class="num">回调均量/缩量基准</th>
+                  <th class="num">今量/缩量基准</th>
+                  <th>类型</th>
+                </tr>
+              </thead>
+              <tbody id="s2Body">
+                <tr><td colspan="12" class="table-empty">加载战法2名单…（全市场逐只扫描，约需 1–3 分钟）</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="s1-extra" id="s2Extra" hidden></div>
+          <p class="breadth-note" id="s2Note">股票池：全市场扫描（沪深 A 股，剔除 ST/*ST、北交所、停牌），不再依赖涨停池；日线前复权，成交量统一为手（100 股=1 手）。涨停=收盘维持涨停，盘中涨停后开板不算。窗口 T-7~T（含最新交易日）。剔除：T-8~T-1 均无收盘涨停且仅 T 涨停；T-1 与 T 为 2 连板。锚日=窗口内最新收盘涨停日（连板取最后一板）。量能：锚日为连板后段时锚日量不设要求、缩量基准=该连板首板日量，统计范围=首板之后至 T-1 的日均量；锚日为首板时锚日量≥前5日均量1.4倍、缩量基准=锚日量，统计范围=锚日之后至 T-1 的日均量；日均量≤基准75%（≤50% 优选、50–70% 合格、70–75% 临界）。价格：锚日后每日收盘≥锚日最低价；T 收盘&gt;锚日~T-1 的最高价；T 涨幅≥3%。默认按回调天数倒序，点表头可切换正序。</p>
+        </article>
+      </div>
+
+      <div id="s3Panel" hidden>
+        <article class="panel">
+          <div class="table-toolbar">
+            <span class="muted" id="s3Meta">加载中…</span>
+            <span class="muted" id="s3Scope">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th class="col-idx">#</th>
+                  <th>代码</th>
+                  <th>名称</th>
+                  <th class="num">收盘价</th>
+                  <th class="num">今日涨幅</th>
+                  <th>锚定日</th>
+                  <th class="num">锚定日涨幅</th>
+                  <th class="num sortable" data-sort-days title="点击切换回调天数排序">回调天数 ↓</th>
+                  <th class="num">回调均量/缩量基准</th>
+                  <th class="num">单日最大量/缩量基准</th>
+                  <th class="num">距锚定日高点</th>
+                </tr>
+              </thead>
+              <tbody id="s3Body">
+                <tr><td colspan="11" class="table-empty">加载战法3名单…（全市场逐只扫描，约需 1–3 分钟）</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="s1-extra" id="s3Extra" hidden></div>
+          <p class="breadth-note" id="s3Note">股票池：全市场扫描（沪深 A 股，剔除 ST/*ST、北交所、停牌），不再依赖涨停池；日线不足 20 根剔除。涨停判定：收盘价=涨停价（主板 10%、创业板/科创板 20%，容差 max(0.12%, 半分钱)），且锚日收盘价=当日最高价（一字板亦可，不设振幅条件）。锚点：近 8 个交易日最新的收盘涨停日，该日即最新交易日则整只剔除，连板不回测取最后一板为锚。量能：锚为首板时锚日量≥前5日均量1.4倍、缩量基准=锚日量；锚为连板后段时锚日量不设要求、缩量基准=该连板首板日量。回调段：锚次日~今日 1–7 个交易日（自涨停次日起算），段内任一收盘&lt;锚日最低价剔除（盘中破线不算），段内日均量≤75%（≤50% 优选、50–70% 合格、70–75% 临界，不设单日量上限）。价格前复权（腾讯日 K，qfq）。默认按回调天数倒序，点表头可切换正序。</p>
+        </article>
+      </div>
+    </section>
+
+    <div id="s4Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s4Meta">加载中…</span>
+          <span class="muted" id="s4Scope">--</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">现价</th>
+                <th class="num">今日涨幅</th>
+                <th class="num">最大连板</th>
+                <th class="num">拉升涨幅</th>
+                <th>高点日</th>
+                <th class="num">距高点回撤</th>
+                <th class="num">30日线</th>
+              </tr>
+            </thead>
+            <tbody id="s4Body">
+              <tr><td colspan="10" class="table-empty">加载战法4名单…（全市场扫描约需 20–60 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="s1-extra" id="s4Extra" hidden></div>
+        <p class="breadth-note" id="s4Note">先剔除 ST/*ST、北交所、上市不足 60 日新股 → 近 40 个交易日（T-40~T）最大连续收盘涨停 ≥2 天（前复权收盘价对涨停价）→ 9-28 收盘至区间最高价涨幅 ≥70% 且最高价日早于今日 → 今日最低跌破 30 日线、收盘站回（30 日均线按前复权收盘含当日）→ 前 6 个交易日（T-6~T-1）仅允许 T-1 跌破 30 日线，其余 5 日最低价均 ≥ 当日 30 日线。</p>
+      </article>
+    </div>
+
+    <div id="s5Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s5Meta">加载中…</span>
+          <span class="muted" id="s5Scope">--</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">收盘价</th>
+                <th class="num">今日涨幅</th>
+                <th class="num">年高后回撤</th>
+                <th class="num">现价回撤</th>
+                <th class="num">区间最高</th>
+                <th class="num">区间最低</th>
+                <th>低点日期</th>
+                <th class="num">MA5</th>
+                <th class="num">MA20</th>
+                <th class="sortable" id="s5CrossTh" data-sort-cross="1">金叉日 ↓</th>
+                <th class="num">DIF</th>
+              </tr>
+            </thead>
+            <tbody id="s5Body">
+              <tr><td colspan="14" class="table-empty">加载战法5名单…（全市场扫描约需 20–60 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="s1-extra" id="s5Extra" hidden></div>
+        <p class="breadth-note" id="s5Note">全市场扫描（剔除 ST、北交所、停牌；不足一年用可得区间，至少 30 根）→ 区间最高价 → 其后最低价（低点可早于今日），回撤 &gt;30%，另列低点日期与现价回撤 → 最近 4 个交易日内 MA5 上穿 MA20 且当日 MA5&gt;MA20 → 金叉前 20 日无 MA5&gt;MA20 → MACD（10/20/8）当日 DIF&gt;DEA 且本次金叉前 16 日无 DIF&gt;DEA。K 线为前复权；DIF 在零轴上方（DIF&gt;0）以金色 ● 标记。不做涨跌幅、市值过滤。</p>
+      </article>
+    </div>
+
+    <div id="s6Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s6Meta">加载中…</span>
+          <span class="muted" id="s6Scope">--</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">现价</th>
+                <th class="num">今日涨幅</th>
+                <th class="num">20日涨停次数</th>
+                <th class="num">区间最高收盘</th>
+                <th class="num">回调幅度</th>
+                <th>最近涨停日</th>
+                <th>今日状态</th>
+              </tr>
+            </thead>
+            <tbody id="s6Body">
+              <tr><td colspan="10" class="table-empty">加载战法6·宝丰隆名单…（全市场扫描约需 15 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="s1-extra" id="s6Extra" hidden></div>
+        <p class="breadth-note" id="s6Note">全市场扫描（剔除 ST、北交所、停牌；先按今日涨幅 &gt;0.5% 前置剔除）→ 近 20 个交易日累计涨停 ≥2 次（不要求连板）→ 最新价较区间最高收盘回调 ≥8% → 最近一次涨停不在近 3 个交易日内；价格前复权。</p>
+      </article>
+    </div>
+
+    <div id="s7Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s7Meta">加载中…</span>
+          <span class="muted" id="s7Scope">--</span>
+        </div>
+        <div class="s8-filters">
+          <input id="s7Search" class="s8-search" type="search" placeholder="搜索代码 / 名称" />
+          <button class="s8-chip" data-chip="today">仅二底为今日</button>
+          <button class="s8-chip" data-chip="neck">距颈 &lt; 5%</button>
+          <button class="s8-chip" data-chip="shrink">二底缩量 &lt; 0.7</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">现价</th>
+                <th class="num">今日涨幅</th>
+                <th>30日走势</th>
+                <th class="num sortable" data-sort="l1">一底</th>
+                <th class="num sortable" data-sort="l2">二底</th>
+                <th class="sortable" data-sort="l2Date">二底日期 ↑</th>
+                <th class="num sortable" data-sort="gap">间隔</th>
+                <th class="num sortable" data-sort="raise">底部抬高</th>
+                <th class="num">颈线</th>
+                <th class="num sortable" data-sort="distNeck">距颈</th>
+                <th class="num sortable" data-sort="bounce">中反弹</th>
+                <th class="num sortable" data-sort="fromL2">距二底</th>
+                <th class="num sortable" data-sort="volRatio">量能比</th>
+                <th class="num sortable" data-sort="distHigh">距30日高</th>
+              </tr>
+            </thead>
+            <tbody id="s7Body">
+              <tr><td colspan="17" class="table-empty">加载 W 底名单…（全市场扫描约需 20 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="s1-extra" id="s7Extra" hidden></div>
+        <p class="breadth-note" id="s7Note">硬条件：近 30 个交易日窗口；二底为近 5 个交易日内的最低价（不要求摆动低点）；一底为二底前 ≥8 日内的区间最低价（不要求摆动低点）；二底 &gt; 一底；一底与二底之间不得出现低于一底的日低；剔除 ST/退市、北交所（4/8 开头 + 92X）、上市不足 40 交易日、当日无成交。形态过滤：两底间隔 10–26 日、底部抬高 0.5%–6%、中间反弹（颈线÷一底−1）8%–25%、二底前后 5 日均量 ÷ 一底前后 5 日均量 ≤1.1、现价 ≥ 二底且距二底 ≤15%。价格前复权（腾讯日 K，qfq）。</p>
+      </article>
+    </div>
+
+    <div id="s8Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s8Meta">加载中…</span>
+          <span class="muted" id="s8Scope">--</span>
+        </div>
+        <div class="s8-filters">
+          <button class="s8-chip active" data-rule="all">全部</button>
+          <button class="s8-chip" data-rule="倒锤">倒锤 · RSI5&lt;15</button>
+          <button class="s8-chip" data-rule="背离">背离 · 新低+次日确认</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">现价</th>
+                <th class="num">今日涨幅</th>
+                <th>命中</th>
+                <th>新低日</th>
+                <th class="num">新低/RSI</th>
+                <th>倒锤日</th>
+                <th class="num">量比</th>
+                <th>MACD金叉</th>
+                <th>MA5/20金叉</th>
+                <th class="num">跨度</th>
+                <th class="num">距金叉</th>
+              </tr>
+            </thead>
+            <tbody id="s8Body">
+              <tr><td colspan="14" class="table-empty">加载中…（全市场扫描约需 25 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="breadth-note" id="s8Note">全市场扫描（A 股 + 北交所，剔除 ST/*ST/退市、停牌；前复权日 K，收盘后运行）。共用前置：MA5&gt;MA20 且 DIF&gt;DEA；MACD(10,20,8)；5/20 金叉在近 5 日内；MACD 金叉日 ≥ 新低日、5/20 金叉日 ≥ MACD 金叉日，否则剔除；RSI5 用 α=1/5 Wilder。路径A 纯 RSI 背离：新低日在近 45 日内成立（低于此前 45 根最低）、次日收盘收复新低日最高价确认，两低点 RSI5 均&lt;50 且新低日 RSI5 高于前低（底背离），新低日量 ≥ 前一日 1.45 倍，不要求倒锤。路径B 倒锤：近 20 日内任一天倒锤、RSI5&lt;15、上影≥2×实体且≥0.5×振幅、实体≤0.4×振幅、最高&lt;前一日最低、量≥前日 1.45 倍、次日再新低。两条都满足标「双规则」，按距 5/20 金叉天数排序。</p>
+      </article>
+    </div>
+
+    <div id="s9Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s9Meta">加载中…</span>
+          <span class="muted" id="s9Scope">--</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">现价</th>
+                <th class="num">今日涨幅</th>
+                <th>命中</th>
+                <th>倒垂线日</th>
+                <th class="num">当日跌幅</th>
+                <th>确认日</th>
+                <th class="num">确认日涨幅</th>
+                <th class="num">实体/振幅</th>
+                <th class="num">上影/振幅</th>
+                <th class="num">下影/振幅</th>
+              </tr>
+            </thead>
+            <tbody id="s9Body">
+              <tr><td colspan="13" class="table-empty">加载中…（全市场扫描约需 15 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="s1-extra" id="s9Extra" hidden></div>
+        <p class="breadth-note" id="s9Note">倒垂线判定：实体 ≤ 当日振幅 35%；上影 ≥ 实体 2 倍（大实体可放宽为 ≥ 振幅 30%）；下影 ≤ 实体 50%；实体下沿落在振幅底部 20% 内；一字涨跌停（振幅=0）与光头大阴线天然排除。规则1（第二天开盘前用）：上上个交易日倒垂线且当日真跌 ≥6.5%，上个交易日真涨 >3%。规则2（当日盘中/收盘用）：上个交易日倒垂线且真跌 ≥6.5%、倒垂线前一个交易日真跌 ≥2%，今日真涨 >3%。跌幅按真实符号计算（不做绝对值折算），以收盘价定稿；剔除 ST/*ST 与北交所。</p>
+      </article>
+    </div>
+
+    <div id="s10Panel" hidden>
+      <article class="panel">
+        <div class="table-toolbar">
+          <span class="muted" id="s10Meta">加载中…</span>
+          <span class="muted" id="s10Scope">--</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>代码</th>
+                <th>名称</th>
+                <th class="num">收盘价</th>
+                <th class="num">今日涨幅</th>
+                <th>T-2 涨停日</th>
+                <th>T-1 涨停日</th>
+                <th class="num">T-1量/T-2量</th>
+                <th class="num">今日量/T-2量</th>
+                <th class="num">实体/振幅</th>
+                <th class="num">上影/下影</th>
+                <th class="num">昨开/今低</th>
+              </tr>
+            </thead>
+            <tbody id="s10Body">
+              <tr><td colspan="12" class="table-empty">加载中…（全市场扫描约需 15 秒）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="s1-extra" id="s10Extra" hidden></div>
+        <p class="breadth-note" id="s10Note">二板巨量分歧：T-2、T-1 连续两日收盘涨停（前复权收盘=涨停价，容差 max(0.0012, 0.005/涨停价)）；T-1 量 ≥ T-2 量×4；T 日收十字星（实体÷振幅 ≤25%）、上影线 > 下影线、收盘 < T-1 收盘且跌幅 ∈ (-5%,0)、T 量 ≥ T-2 量×7、T 最低价 > T-1 开盘价。成交量按手比较；先剔除 ST/*ST/退市、北交所(4/8/92)、停牌；K 线前复权。</p>
+      </article>
+    </div>
+
+    <section class="section" id="about">
+      <div class="section-head">
+        <div>
+          <h2>数据说明</h2>
+          <p>关于本看板的数据来源与计算口径</p>
+        </div>
+      </div>
+      <article class="panel about">
+        <ul>
+          <li><b>数据来源：</b>腾讯证券行情（指数、个股实时行情、日 K）与新浪财经（全市场快照、行业板块、概念板块、榜单），由本服务的同源接口代理并缓存后提供给页面。</li>
+          <li><b>涨跌停口径：</b>按各板块涨跌幅限制计算——主板 10%、创业板/科创板 20%、北交所 30%、主板 ST 5%；炸板指当日最高价触及涨停价但当前未封板的个股。</li>
+          <li><b>板块热力：</b>行业、概念板块各按当日涨跌幅排序，分别取涨幅前 15 与跌幅前 15 展示。</li>
+          <li><b>战法1口径：</b>全市场扫描，近 8 个交易日内出现收盘涨停（收盘价 = 涨停价，即前收盘 ×(1+涨跌幅限制) 四舍五入到分；主板 10%、创业板 300/301 与科创板 688 为 20%），且涨停日量 &gt; 涨停日前一日量；涨停次日量 &gt; 涨停日量且次日收盘未涨停；现价低于涨停日收盘价（已回调）；涨停日之后（含次日）所有收盘价的最低值 ≥ 涨停日最低价；不要求收阴。缩量口径按 max(涨停日量, 涨停次日量) 计算：模式1 ≤30%、模式2 ≤40%、模式3 ≤50%、模式4 ≤60%，模式5 为今日量 ≤ 12-03 单日成交量 ×50%。模式1~4 互斥去重：个股只归入其命中的最严格一档（≤30% 归模式1，≤40% 归模式2，≤50% 归模式3，≤60% 归模式4），模式5 独立判定。剔除 ST 与北交所，日线前复权，成交量统一折算为手。</li>
+          <li><b>战法2口径（N 字结构）：</b>全市场扫描（沪深 A 股，剔除 ST/*ST、北交所、停牌），不再依赖涨停池；日线前复权，成交量统一折算为手（100 股=1 手）。涨停=收盘维持涨停（盘中涨停后开板不算）。窗口 T-7~T（含最新交易日）。剔除：T-8~T-1 均无收盘涨停且仅 T 涨停；T-1 与 T 为 2 连板。锚日=窗口内最新收盘涨停日，连板取该连板最后一板。量能：锚日为连板后段时锚日量不设要求、缩量基准=该连板首板日量，统计范围=首板之后至 T-1 的日均量；锚日为首板时锚日量≥前5日均量1.4倍、缩量基准=锚日量，统计范围=锚日之后至 T-1 的日均量；日均量≤基准75%（≤50% 优选、50–70% 合格、70–75% 临界）。价格：锚日后每日收盘≥锚日最低价；T 收盘&gt;锚日~T-1 的最高价；T 涨幅≥3%。默认按回调天数倒序。</li>
+          <li><b>战法3口径（N 字回调中）：</b>全市场扫描（沪深 A 股，剔除 ST/*ST、北交所、停牌），不再依赖涨停池；涨停判定为收盘价=涨停价（主板 10%、创业板/科创板 20%、ST 5%，容差 max(0.12%, 半分钱)），且锚日收盘价=当日最高价（一字板亦可，不设振幅条件）。锚点：近 8 个交易日最新的收盘涨停日，若该日即最新交易日则整只剔除；连板不回测，取该连板最后一板为锚。量能：锚为首板（连板起点=锚）时锚日量≥前5日均量1.4倍、缩量基准=锚日量；锚为连板后段时锚日量不设要求、缩量基准=该连板首板日量。回调段：锚次日~今日 1–7 个交易日（自涨停次日起算），段内任一收盘&lt;锚日最低价剔除（盘中破线不算），段内日均量≤75%（≤50% 优选、50–70% 合格、70–75% 临界），不设单日量上限。默认按回调天数倒序。</li>
+          <li><b>候选池：</b>战法1 仅在实时行情源异常时才回退使用东财+同花顺涨停池；其余战法（2–9）均为全市场股票池，先统一剔除 ST/*ST、北交所、停牌，再判断策略条件。</li>
+          <li><b>战法4口径（连板回踩企稳）：</b>先剔除 ST/*ST、北交所、上市不足 60 个交易日新股。连板：近 40 个交易日（T-40~T）最大连续收盘涨停 ≥2 天（前复权收盘价封涨停价识别，主板 10%、创业板/科创板 20%）。拉升涨幅：9-28 收盘 → 区间最高价涨幅 ≥70%（前复权），且最高价日必须早于今日，其后为回调段。今日企稳：今日最低价 &lt; 今日 30 日均线且收盘价 &gt; 今日 30 日均线（均线按前复权收盘价含当日）。守线：近 6 个交易日（T-6~T-1）仅允许 T-1 跌破 30 日线，其余 5 日最低价均 ≥ 当日 30 日线；今日的破线收回由第 4 条单独判定，不重复计入。</li>
+          <li><b>战法5口径（深跌首叉）：</b>全市场扫描，剔除 ST、北交所、停牌；用可得区间，不足一年也照算（至少 30 根K线）。区间最高价 → 其后最低价（低点可早于今日），回撤 &gt;30%，用日内 high/low；另列低点日期与现价回撤（区间最高→现价）。MA5/MA20 为收盘价 5 日/20 日简单均线；MA5 上穿 MA20 发生在最近 4 个交易日且当日 MA5&gt;MA20；该次金叉往前 20 个交易日内无 MA5&gt;MA20。MACD（10/20/8，EMA）：当日 DIF&gt;DEA，且本次 DIF 上穿 DEA 往前 16 个交易日内无 DIF&gt;DEA。K 线为前复权；DIF 在零轴上方（DIF&gt;0）在 DIF 列以金色 ● 标记。不做今日涨跌幅、市值过滤。</li>
+          <li><b>战法6口径（宝丰隆）：</b>全市场扫描，剔除 ST/*ST 与北交所、停牌；先按今日涨幅 &gt;0.5% 前置剔除。近 20 个交易日累计收盘涨停 ≥2 次（非连续，收盘价封在涨停价）；最新价 ÷ 区间最高收盘 −1 ≤ −8%；最近一次涨停不在最近 3 个交易日内；价格前复权。候选 = 通过涨停次数、回调、涨幅三条（含随后被“近 3 日涨停”剔除的样本），入选 = 最终命中。</li>
+          <li><b>战法7 W底口径：</b>全市场扫描（沪深 A 股，剔除 ST/*ST、北交所（4/8 开头 + 92X）、停牌）；30 日窗口 + 二底=近 5 日最低价 + 一底=二底前 ≥8 日区间最低价（均不要求摆动低点）+ 底部抬高 + 两底之间不得出现低于一底的日低；叠加间隔 10–26 日、抬高 0.5–6%、中反弹（颈线÷一底−1）8–25%、二底缩量 ≤1.1、现价距二底 ≤15%；距颈 =（颈线÷现价−1），负值即已破颈。价格前复权（腾讯日 K，qfq）。</li>
+          <li><b>战法8 口径（RSI 背离 / 倒锤）：</b>全市场扫描（A 股 + 北交所，剔除 ST/*ST/退市、停牌），价格前复权（qfq，收盘后运行）。MACD 金叉日 ≥ 新低日、5/20 金叉日 ≥ MACD 金叉日、5/20 金叉距今日 ≤5 日，否则剔除；MA5&gt;MA20 且 DIF&gt;DEA。纯 RSI 背离：新低日成立 + 次日确认，不要求倒锤，两低点 RSI5 均 &lt;50 且新低日 RSI5 高于前低。倒锤：近 20 日内任一天，RSI5 &lt;15。量能：新低日、倒锤日量 ≥ 前一日 1.45 倍。窗口：倒锤在近 20 日内任一天，新低在近 45 日内任一天。</li>
+          <li><b>战法9 雷神之锤：</b>倒垂线日必须真跌 ≥6.5%（收盘价定稿、不做绝对值），确认日必须真涨 >3%；规则1 用 T-2 形态 + T-1 确认，规则2 用 T-1 形态 + 今日确认（且要求倒垂线前一个交易日真跌 ≥2%），两套只差一天。全市场扫描（剔除 ST/*ST、北交所、停牌），价格前复权（腾讯日 K，qfq）。</li>
+          <li><b>战法10 二板巨量分歧：</b>T-2、T-1 连续两日收盘涨停（前复权收盘=涨停价，容差 max(0.0012, 0.005/涨停价)）；T-1 量 ≥ T-2 量×4；T 日收十字星（实体÷振幅 ≤25%）、上影线 > 下影线、收盘 < T-1 收盘且跌幅 ≤5%、T 量 ≥ T-2 量×7、T 最低价 > T-1 开盘价。成交量按手比较；先剔除 ST/*ST/退市、北交所、停牌；K 线前复权。</li>
+          <li><b>战法7/8/9 扫描范围：</b>与战法5/6 一致，全市场扫描（沪深 A 股 5000+ 只，仅剔除 ST/*ST、北交所、停牌），不依赖涨停池或板块限制；面板“全市场 N 只”即剔除后的扫描基数，命中少是条件严格所致，不是池子被截断。</li>
+          <li><b>主力净流入口径：</b>东财「主力净流入」（超大单+大单）沪市与深市合计，约 1 分钟刷新一次；成交额为两市成交额合计。</li>
+          <li><b>成交额对比：</b>交易时段内与上一交易日同一时刻的累计成交额比较；收盘后与上一交易日全天成交额比较。</li>
+          <li><b>免责声明：</b>行情为公开数据、通常延迟约 15 秒，仅用于信息展示，不构成任何投资建议。</li>
+        </ul>
+      </article>
+    </section>
+
+    <footer class="footer">
+      <span>大A数据看板 · 数据来源 腾讯证券 / 新浪财经</span>
+      <span>最后更新：<b id="footTime">--</b></span>
+    </footer>
+  </main>
+</div>
+<div class="scrim" id="scrim"></div>
+<script src="assets/app.js"></script>
+</body>
+</html>
